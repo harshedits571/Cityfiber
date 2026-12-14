@@ -1,3 +1,4 @@
+const os = require('node:os');
 const path = require('node:path');
 const fs = require('node:fs');
 const crypto = require('node:crypto');
@@ -29,9 +30,7 @@ const IS_PROD = process.env.NODE_ENV === 'production';
 app.disable('x-powered-by');
 app.set('trust proxy', 1);
 
-const uploadsDir = isServerless
-  ? path.join('/tmp', 'cityfiber-uploads')
-  : path.join(__dirname, '..', 'data', 'uploads');
+const uploadsDir = path.join(os.tmpdir(), 'cityfiber-uploads');
 try {
   if (!fs.existsSync(uploadsDir)) {
     fs.mkdirSync(uploadsDir, { recursive: true });
@@ -167,7 +166,6 @@ let hydratePromise = null;
 let lastHydratedAt = 0;
 
 async function ensureDbReady(forceRefresh = false) {
-  if (!isServerless) return;
   const now = Date.now();
   if (!forceRefresh && lastHydratedAt > 0 && now - lastHydratedAt < 3000) {
     return;
@@ -192,35 +190,25 @@ async function ensureDbReady(forceRefresh = false) {
 
 // Auto-sync all data mutations to Firebase Firestore (fiber-df6b4) + broadcast SSE
 app.use('/api', async (req, res, next) => {
-  if (isServerless) {
-    await ensureDbReady(false);
-  }
+  await ensureDbReady(false);
   if (
     ['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method) &&
     !req.path.startsWith('/admin/firebase') &&
     !req.path.includes('/login')
   ) {
-    if (isServerless) {
-      const origJson = res.json.bind(res);
-      res.json = (body) => {
-        if (res.statusCode >= 200 && res.statusCode < 400) {
-          return syncAllToFirebase(db)
-            .then(() => {
-              lastHydratedAt = Date.now();
-            })
-            .catch((err) => console.error('[Serverless Firebase Sync Error]', err?.message || err))
-            .finally(() => origJson(body));
-        }
-        return origJson(body);
-      };
-    } else {
-      res.on('finish', () => {
-        if (res.statusCode >= 200 && res.statusCode < 400) {
-          scheduleFirebaseSync(db);
-          broadcastDataChange();
-        }
-      });
-    }
+    const origJson = res.json.bind(res);
+    res.json = (body) => {
+      if (res.statusCode >= 200 && res.statusCode < 400) {
+        return syncAllToFirebase(db)
+          .then(() => {
+            lastHydratedAt = Date.now();
+            if (!isServerless) broadcastDataChange();
+          })
+          .catch((err) => console.error('[Firebase Sync Error]', err?.message || err))
+          .finally(() => origJson(body));
+      }
+      return origJson(body);
+    };
   }
   next();
 });
@@ -253,9 +241,8 @@ function saveBase64Image(dataUrl) {
   const buf = Buffer.from(match[2], 'base64');
   if (buf.length === 0 || buf.length > 5 * 1024 * 1024) return null; // Max 5 MB
   if (!hasValidImageMagicBytes(buf, ext)) return null;
-  if (isServerless) {
-    return dataUrl;
-  }
+  // Store banner image as data URL so both localhost and Vercel persist it in Firebase Firestore
+  return dataUrl;
   const filename = `banner-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.${ext}`;
   const filePath = path.join(uploadsDir, filename);
   fs.writeFileSync(filePath, buf);
@@ -3291,9 +3278,10 @@ app.use((err, req, res, next) => {
 });
 
 if (require.main === module) {
-  app.listen(PORT, () => {
-    console.log(`CityFiber ISP server running at http://localhost:${PORT}`);
-    scheduleFirebaseSync(db, 3000);
+  ensureDbReady(true).then(() => {
+    app.listen(PORT, () => {
+      console.log(`CityFiber ISP server running at http://localhost:${PORT} (Firebase Firestore connected)`);
+    });
   });
 }
 

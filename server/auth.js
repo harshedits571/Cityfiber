@@ -1,5 +1,3 @@
-const fs = require('node:fs');
-const path = require('node:path');
 const crypto = require('node:crypto');
 
 const ADMIN_USERNAME = process.env.ADMIN_USERNAME || 'admin';
@@ -9,29 +7,11 @@ function loadOrCreateSecret() {
   if (process.env.AUTH_SECRET && process.env.AUTH_SECRET.length >= 32) {
     return process.env.AUTH_SECRET;
   }
-  if (process.env.VERCEL || process.env.NOW_REGION) {
-    // Deterministic fallback across serverless cold starts when AUTH_SECRET env is not yet set
-    return crypto
-      .createHash('sha256')
-      .update(`cityfiber-fiber-df6b4-${ADMIN_USERNAME}-${ADMIN_PASSWORD}`)
-      .digest('hex');
-  }
-  const dataDir = path.join(__dirname, '..', 'data');
-  const secretFile = path.join(dataDir, '.auth_secret');
-  try {
-    if (fs.existsSync(secretFile)) {
-      const existing = fs.readFileSync(secretFile, 'utf8').trim();
-      if (existing.length >= 32) return existing;
-    }
-    if (!fs.existsSync(dataDir)) {
-      fs.mkdirSync(dataDir, { recursive: true });
-    }
-    const generated = crypto.randomBytes(48).toString('hex');
-    fs.writeFileSync(secretFile, generated, { mode: 0o600 });
-    return generated;
-  } catch {
-    return crypto.randomBytes(48).toString('hex');
-  }
+  // Deterministic fallback across local & serverless restarts when AUTH_SECRET env is not set
+  return crypto
+    .createHash('sha256')
+    .update(`cityfiber-fiber-df6b4-${ADMIN_USERNAME}-${ADMIN_PASSWORD}`)
+    .digest('hex');
 }
 
 const TOKEN_SECRET = loadOrCreateSecret();

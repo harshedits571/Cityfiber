@@ -1,20 +1,8 @@
-const path = require('node:path');
-const fs = require('node:fs');
 const { DatabaseSync } = require('node:sqlite');
 
 const isServerless = Boolean(process.env.VERCEL || process.env.NOW_REGION || process.env.USE_MEMORY_DB);
-
-let db;
-if (isServerless) {
-  db = new DatabaseSync(':memory:');
-} else {
-  const dataDir = path.join(__dirname, '..', 'data');
-  if (!fs.existsSync(dataDir)) {
-    fs.mkdirSync(dataDir, { recursive: true });
-  }
-  const dbPath = path.join(dataDir, 'isp.db');
-  db = new DatabaseSync(dbPath);
-}
+// Always use in-memory SQLite backed by Firebase Firestore as the single source of truth
+const db = new DatabaseSync(':memory:');
 
 db.exec(`
   PRAGMA foreign_keys = ON;
