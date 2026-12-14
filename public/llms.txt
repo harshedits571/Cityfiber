@@ -1,0 +1,20 @@
+# CityFiber Broadband
+
+> Official website: https://cityfiberbroadband.in/
+
+CityFiber Broadband is a local FTTH (Fiber-to-the-Home) prepaid internet service provider offering high-speed unlimited fiber broadband plans with transparent GST billing and local customer support.
+
+## Key Pages
+- [Home & Fiber Plans](https://cityfiberbroadband.in/): Explore prepaid fiber broadband plans (1, 3, 6, 9, and 12 month options), speeds, and service highlights.
+- [Book New Connection](https://cityfiberbroadband.in/book-connection): Submit a fiber broadband installation request for feasibility check and KYC onboarding.
+- [Subscriber Portal & Quick Pay](https://cityfiberbroadband.in/quick-pay): Existing subscribers can log in to view active plans, download prepaid GST tax invoices, and track support tickets.
+- [Terms & Conditions](https://cityfiberbroadband.in/terms): Service terms, KYC requirements, and equipment rules.
+- [Privacy Policy](https://cityfiberbroadband.in/privacy): How subscriber information and KYC records are protected.
+- [Security Deposit & Refund Policy](https://cityfiberbroadband.in/refund-policy): Details on refundable router/ONT security deposits, 1-month prior written cancellation notice, and 30-day refund settlement.
+
+## Service Highlights
+- Prepaid FTTH fiber plans with unlimited data and zero throttling
+- Flexible 1-month, 3-month, 6-month, 9-month, and 12-month billing cycles
+- Official prepaid tax invoices with 18% GST breakdown
+- Refundable security deposit on router/ONT equipment upon undamaged return
+- Dedicated local installation and support team
