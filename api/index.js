@@ -1,9 +1,12 @@
+const path = require('node:path');
+
 let handlerCache = null;
 
 module.exports = async (req, res) => {
   try {
     if (!handlerCache) {
-      handlerCache = require('../server/index');
+      const serverEntry = path.join(__dirname, '..', 'server', 'index.js');
+      handlerCache = require(serverEntry);
     }
     await handlerCache.ensureDbReady();
     return handlerCache.app(req, res);
