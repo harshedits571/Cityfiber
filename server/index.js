@@ -29,9 +29,15 @@ const IS_PROD = process.env.NODE_ENV === 'production';
 app.disable('x-powered-by');
 app.set('trust proxy', 1);
 
-const uploadsDir = path.join(__dirname, '..', 'data', 'uploads');
-if (!fs.existsSync(uploadsDir)) {
-  fs.mkdirSync(uploadsDir, { recursive: true });
+const uploadsDir = isServerless
+  ? path.join('/tmp', 'cityfiber-uploads')
+  : path.join(__dirname, '..', 'data', 'uploads');
+try {
+  if (!fs.existsSync(uploadsDir)) {
+    fs.mkdirSync(uploadsDir, { recursive: true });
+  }
+} catch {
+  // Ignore on read-only environments
 }
 
 const allowedOrigins = (process.env.CORS_ORIGIN || '')
@@ -247,6 +253,9 @@ function saveBase64Image(dataUrl) {
   const buf = Buffer.from(match[2], 'base64');
   if (buf.length === 0 || buf.length > 5 * 1024 * 1024) return null; // Max 5 MB
   if (!hasValidImageMagicBytes(buf, ext)) return null;
+  if (isServerless) {
+    return dataUrl;
+  }
   const filename = `banner-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.${ext}`;
   const filePath = path.join(uploadsDir, filename);
   fs.writeFileSync(filePath, buf);
