@@ -3,7 +3,7 @@ const fs = require('node:fs');
 const crypto = require('node:crypto');
 const express = require('express');
 const cors = require('cors');
-const { db } = require('./db');
+const { db, isServerless } = require('./db');
 const {
   ADMIN_USERNAME,
   ADMIN_PASSWORD,
@@ -17,6 +17,7 @@ const {
 const { sendOtpEmail } = require('./mailer');
 const {
   syncAllToFirebase,
+  loadFromFirebaseToSqlite,
   scheduleFirebaseSync,
   getFirebaseSyncStatus,
 } = require('./firebaseSync');
@@ -132,6 +133,10 @@ function broadcastDataChange() {
 app.get('/api/events', (req, res) => {
   res.setHeader('Content-Type', 'text/event-stream');
   res.setHeader('Cache-Control', 'no-cache, no-transform');
+  if (isServerless) {
+    res.write(`retry: 30000\ndata: ${JSON.stringify({ type: 'connected', ts: Date.now() })}\n\n`);
+    return res.end();
+  }
   res.setHeader('Connection', 'keep-alive');
   res.flushHeaders?.();
   res.write(`data: ${JSON.stringify({ type: 'connected', ts: Date.now() })}\n\n`);
@@ -152,19 +157,64 @@ app.get('/api/events', (req, res) => {
   });
 });
 
+let hydratePromise = null;
+let lastHydratedAt = 0;
+
+async function ensureDbReady(forceRefresh = false) {
+  if (!isServerless) return;
+  const now = Date.now();
+  if (!forceRefresh && lastHydratedAt > 0 && now - lastHydratedAt < 3000) {
+    return;
+  }
+  if (!hydratePromise) {
+    hydratePromise = (async () => {
+      try {
+        const res = await loadFromFirebaseToSqlite(db);
+        if (!res.loaded && lastHydratedAt === 0) {
+          await syncAllToFirebase(db);
+        }
+        lastHydratedAt = Date.now();
+      } catch (err) {
+        console.error('[Firebase Hydrate Error]', err?.message || err);
+      } finally {
+        hydratePromise = null;
+      }
+    })();
+  }
+  await hydratePromise;
+}
+
 // Auto-sync all data mutations to Firebase Firestore (fiber-df6b4) + broadcast SSE
-app.use('/api', (req, res, next) => {
+app.use('/api', async (req, res, next) => {
+  if (isServerless) {
+    await ensureDbReady(false);
+  }
   if (
     ['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method) &&
     !req.path.startsWith('/admin/firebase') &&
     !req.path.includes('/login')
   ) {
-    res.on('finish', () => {
-      if (res.statusCode >= 200 && res.statusCode < 400) {
-        scheduleFirebaseSync(db);
-        broadcastDataChange();
-      }
-    });
+    if (isServerless) {
+      const origJson = res.json.bind(res);
+      res.json = (body) => {
+        if (res.statusCode >= 200 && res.statusCode < 400) {
+          return syncAllToFirebase(db)
+            .then(() => {
+              lastHydratedAt = Date.now();
+            })
+            .catch((err) => console.error('[Serverless Firebase Sync Error]', err?.message || err))
+            .finally(() => origJson(body));
+        }
+        return origJson(body);
+      };
+    } else {
+      res.on('finish', () => {
+        if (res.statusCode >= 200 && res.statusCode < 400) {
+          scheduleFirebaseSync(db);
+          broadcastDataChange();
+        }
+      });
+    }
   }
   next();
 });
@@ -3214,7 +3264,7 @@ app.post('/api/admin/firebase/sync', requireAdmin, async (req, res) => {
 // ==========================================
 
 const distDir = path.join(__dirname, '..', 'dist');
-if (fs.existsSync(distDir)) {
+if (!isServerless && fs.existsSync(distDir)) {
   app.use(express.static(distDir));
   app.get('/{*splat}', (req, res, next) => {
     if (req.path.startsWith('/api')) return next();
@@ -3231,7 +3281,11 @@ app.use((err, req, res, next) => {
   });
 });
 
-app.listen(PORT, () => {
-  console.log(`CityFiber ISP server running at http://localhost:${PORT}`);
-  scheduleFirebaseSync(db, 3000);
-});
+if (require.main === module) {
+  app.listen(PORT, () => {
+    console.log(`CityFiber ISP server running at http://localhost:${PORT}`);
+    scheduleFirebaseSync(db, 3000);
+  });
+}
+
+module.exports = { app, ensureDbReady };

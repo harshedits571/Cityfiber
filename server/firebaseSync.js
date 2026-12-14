@@ -141,11 +141,6 @@ const SYNC_TABLES = [
         .filter(Boolean)
         .join('-');
     },
-    sanitize: (row) => {
-      const copy = { ...row };
-      delete copy.password_hash;
-      return copy;
-    },
   },
 ];
 
@@ -224,6 +219,72 @@ async function syncAllToFirebase(sqliteDb) {
   }
 }
 
+async function loadFromFirebaseToSqlite(sqliteDb) {
+  const fsDb = getDb();
+  const snapshots = {};
+  let hasAnyCoreData = false;
+
+  for (const cfg of SYNC_TABLES) {
+    const snap = await getDocs(collection(fsDb, cfg.table));
+    snapshots[cfg.table] = snap.docs.map((d) => d.data());
+    if (['settings', 'plans', 'customers'].includes(cfg.table) && snap.docs.length > 0) {
+      hasAnyCoreData = true;
+    }
+  }
+
+  if (!hasAnyCoreData) {
+    return { loaded: false, counts: {} };
+  }
+
+  const counts = {};
+  sqliteDb.exec('PRAGMA foreign_keys = OFF;');
+  try {
+    for (const cfg of SYNC_TABLES) {
+      const docs = snapshots[cfg.table] || [];
+      const tableCols = sqliteDb
+        .prepare(`PRAGMA table_info(${cfg.table})`)
+        .all()
+        .map((c) => c.name);
+      sqliteDb.exec(`DELETE FROM ${cfg.table};`);
+
+      let maxId = 0;
+      for (const item of docs) {
+        if (cfg.table === 'customer_accounts' && item.password_hash === undefined) {
+          item.password_hash = '';
+        }
+        const cols = tableCols.filter((col) => item[col] !== undefined);
+        if (cols.length === 0) continue;
+        const placeholders = cols.map(() => '?').join(', ');
+        const values = cols.map((col) => (item[col] === undefined ? null : item[col]));
+        sqliteDb
+          .prepare(`INSERT OR REPLACE INTO ${cfg.table} (${cols.join(', ')}) VALUES (${placeholders})`)
+          .run(...values);
+        if (item.id && Number(item.id) > maxId) {
+          maxId = Number(item.id);
+        }
+      }
+
+      if (tableCols.includes('id') && maxId > 0) {
+        try {
+          sqliteDb
+            .prepare('INSERT OR REPLACE INTO sqlite_sequence (name, seq) VALUES (?, ?)')
+            .run(cfg.table, maxId);
+        } catch {
+          // sqlite_sequence may not exist yet for tables without autoincrement inserts
+        }
+      }
+      counts[cfg.table] = docs.length;
+    }
+  } finally {
+    sqliteDb.exec('PRAGMA foreign_keys = ON;');
+  }
+
+  syncState.lastSyncAt = new Date().toISOString();
+  syncState.lastCounts = counts;
+  syncState.lastError = null;
+  return { loaded: true, counts };
+}
+
 function scheduleFirebaseSync(sqliteDb, delayMs = 1500) {
   if (syncTimer) clearTimeout(syncTimer);
   syncTimer = setTimeout(() => {
@@ -238,6 +299,7 @@ function getFirebaseSyncStatus() {
 module.exports = {
   firebaseConfig,
   syncAllToFirebase,
+  loadFromFirebaseToSqlite,
   scheduleFirebaseSync,
   getFirebaseSyncStatus,
 };

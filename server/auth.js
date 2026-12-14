@@ -9,6 +9,13 @@ function loadOrCreateSecret() {
   if (process.env.AUTH_SECRET && process.env.AUTH_SECRET.length >= 32) {
     return process.env.AUTH_SECRET;
   }
+  if (process.env.VERCEL || process.env.NOW_REGION) {
+    // Deterministic fallback across serverless cold starts when AUTH_SECRET env is not yet set
+    return crypto
+      .createHash('sha256')
+      .update(`cityfiber-fiber-df6b4-${ADMIN_USERNAME}-${ADMIN_PASSWORD}`)
+      .digest('hex');
+  }
   const dataDir = path.join(__dirname, '..', 'data');
   const secretFile = path.join(dataDir, '.auth_secret');
   try {

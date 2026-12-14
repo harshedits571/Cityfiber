@@ -2,13 +2,19 @@ const path = require('node:path');
 const fs = require('node:fs');
 const { DatabaseSync } = require('node:sqlite');
 
-const dataDir = path.join(__dirname, '..', 'data');
-if (!fs.existsSync(dataDir)) {
-  fs.mkdirSync(dataDir, { recursive: true });
-}
+const isServerless = Boolean(process.env.VERCEL || process.env.NOW_REGION || process.env.USE_MEMORY_DB);
 
-const dbPath = path.join(dataDir, 'isp.db');
-const db = new DatabaseSync(dbPath);
+let db;
+if (isServerless) {
+  db = new DatabaseSync(':memory:');
+} else {
+  const dataDir = path.join(__dirname, '..', 'data');
+  if (!fs.existsSync(dataDir)) {
+    fs.mkdirSync(dataDir, { recursive: true });
+  }
+  const dbPath = path.join(dataDir, 'isp.db');
+  db = new DatabaseSync(dbPath);
+}
 
 db.exec(`
   PRAGMA foreign_keys = ON;
@@ -652,4 +658,4 @@ if (!has40Mbps) {
 // Keep per-payment upstream_share at 0 so Upstream ISP payouts are tracked directly via Upstream ISP / RailWire expenses
 db.exec('UPDATE payments SET upstream_share = 0 WHERE upstream_share != 0');
 
-module.exports = { db };
+module.exports = { db, isServerless };
