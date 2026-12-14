@@ -209,6 +209,12 @@ export default function CustomerSite({ onNavigateQuickPay, onNavigateBook, onNav
   const [planCategory, setPlanCategory] = useState('all'); // 'all' | 'wifi_only' | 'wifi_ott' | 'iptv'
   const [openFaqIdx, setOpenFaqIdx] = useState(0);
   const [loading, setLoading] = useState(true);
+  const [showSplash, setShowSplash] = useState(true);
+
+  useEffect(() => {
+    const t = setTimeout(() => setShowSplash(false), 850);
+    return () => clearTimeout(t);
+  }, []);
 
   // Lead / Interest Form
   const [selectedPlanId, setSelectedPlanId] = useState('');
@@ -356,6 +362,78 @@ export default function CustomerSite({ onNavigateQuickPay, onNavigateBook, onNav
   };
 
   const selectedPlanObj = plans.find((p) => String(p.id) === String(selectedPlanId));
+
+  if (showSplash) {
+    return (
+      <div className="fixed inset-0 z-50 bg-[#0D0D0C] flex flex-col items-center justify-center px-6 select-none">
+        <div className="relative flex items-center justify-center animate-logo-splash">
+          <div className="absolute -inset-6 rounded-full bg-[#E85D04]/20 blur-2xl animate-pulse" />
+          <div className="relative flex flex-col items-center gap-4">
+            <div className="w-20 h-20 rounded-2xl bg-white/95 p-2.5 shadow-2xl shadow-[#E85D04]/25 flex items-center justify-center ring-2 ring-[#E85D04]/40">
+              <img
+                src="/logo.png"
+                alt="CityFiber Broadband"
+                className="w-full h-full object-contain"
+              />
+            </div>
+            <img
+              src="/CityFiber.png"
+              alt="CityFiber"
+              className="h-9 object-contain brightness-0 invert"
+            />
+          </div>
+        </div>
+        <div className="mt-8 w-44 h-1 rounded-full bg-white/10 overflow-hidden">
+          <div className="h-full w-1/2 rounded-full bg-gradient-to-r from-[#E85D04] via-[#FF8C42] to-[#E85D04] animate-fiber-bar" />
+        </div>
+        <p className="mt-3 text-xs tracking-widest uppercase text-white/50 font-medium">
+          Pure Optical Fiber
+        </p>
+      </div>
+    );
+  }
+
+  if (loading) {
+    return (
+      <div className="min-h-screen flex flex-col bg-white text-[#141413]">
+        <header className="sticky top-0 z-30 bg-white/95 border-b border-slate-200/80">
+          <div className="max-w-7xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-4">
+            <div className="flex items-center gap-3">
+              <div className="w-8 h-8 rounded-lg bg-slate-200 animate-pulse" />
+              <div className="w-28 h-5 rounded-md bg-slate-200 animate-pulse" />
+            </div>
+            <div className="hidden md:flex items-center gap-5">
+              {[1, 2, 3, 4].map((n) => (
+                <div key={n} className="w-16 h-4 rounded bg-slate-200 animate-pulse" />
+              ))}
+            </div>
+            <div className="flex items-center gap-2">
+              <div className="w-24 h-9 rounded-lg bg-slate-200 animate-pulse" />
+              <div className="w-28 h-9 rounded-lg bg-orange-200/80 animate-pulse" />
+            </div>
+          </div>
+        </header>
+
+        <main className="max-w-7xl w-full mx-auto px-4 sm:px-6 py-6 space-y-8">
+          <div className="h-72 sm:h-96 rounded-2xl bg-slate-200 animate-pulse" />
+          <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+            {[1, 2, 3, 4].map((n) => (
+              <div key={n} className="h-20 rounded-xl bg-slate-100 border border-slate-200/70 animate-pulse" />
+            ))}
+          </div>
+          <div className="space-y-4 pt-4">
+            <div className="w-56 h-7 mx-auto rounded-lg bg-slate-200 animate-pulse" />
+            <div className="w-80 max-w-full h-4 mx-auto rounded bg-slate-100 animate-pulse" />
+            <div className="grid sm:grid-cols-2 lg:grid-cols-4 gap-5 pt-4">
+              {[1, 2, 3, 4].map((n) => (
+                <div key={n} className="h-80 rounded-2xl bg-orange-50/70 border border-orange-100 animate-pulse" />
+              ))}
+            </div>
+          </div>
+        </main>
+      </div>
+    );
+  }
 
   return (
     <div className="min-h-screen flex flex-col bg-white text-[#141413]">

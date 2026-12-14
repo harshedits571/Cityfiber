@@ -166,45 +166,47 @@ async function syncAllToFirebase(sqliteDb) {
     const customerById = Object.fromEntries(allCustomers.map((c) => [c.id, c]));
     const ctx = { customerById };
 
-    for (const cfg of SYNC_TABLES) {
-      const rows = sqliteDb.prepare(`SELECT * FROM ${cfg.table}`).all();
-      const colRef = collection(fsDb, cfg.table);
-      const existingSnap = await getDocs(colRef);
-      const activeIds = new Set();
+    await Promise.all(
+      SYNC_TABLES.map(async (cfg) => {
+        const rows = sqliteDb.prepare(`SELECT * FROM ${cfg.table}`).all();
+        const colRef = collection(fsDb, cfg.table);
+        const existingSnap = await getDocs(colRef);
+        const activeIds = new Set();
 
-      let batch = writeBatch(fsDb);
-      let opCount = 0;
+        let batch = writeBatch(fsDb);
+        let opCount = 0;
 
-      const commitIfNeeded = async (force = false) => {
-        if (opCount >= 400 || (force && opCount > 0)) {
-          await batch.commit();
-          batch = writeBatch(fsDb);
-          opCount = 0;
-        }
-      };
+        const commitIfNeeded = async (force = false) => {
+          if (opCount >= 400 || (force && opCount > 0)) {
+            await batch.commit();
+            batch = writeBatch(fsDb);
+            opCount = 0;
+          }
+        };
 
-      for (const rawRow of rows) {
-        const docId = cfg.getDocId(rawRow, ctx);
-        activeIds.add(docId);
-        const payload = cfg.sanitize ? cfg.sanitize(rawRow) : { ...rawRow };
-        payload._synced_at = new Date().toISOString();
-        batch.set(doc(fsDb, cfg.table, docId), payload);
-        opCount += 1;
-        await commitIfNeeded(false);
-      }
-
-      // Remove stale docs deleted from SQLite
-      for (const snapDoc of existingSnap.docs) {
-        if (!activeIds.has(snapDoc.id)) {
-          batch.delete(doc(fsDb, cfg.table, snapDoc.id));
+        for (const rawRow of rows) {
+          const docId = cfg.getDocId(rawRow, ctx);
+          activeIds.add(docId);
+          const payload = cfg.sanitize ? cfg.sanitize(rawRow) : { ...rawRow };
+          payload._synced_at = new Date().toISOString();
+          batch.set(doc(fsDb, cfg.table, docId), payload);
           opCount += 1;
           await commitIfNeeded(false);
         }
-      }
 
-      await commitIfNeeded(true);
-      counts[cfg.table] = rows.length;
-    }
+        // Remove stale docs deleted from SQLite
+        for (const snapDoc of existingSnap.docs) {
+          if (!activeIds.has(snapDoc.id)) {
+            batch.delete(doc(fsDb, cfg.table, snapDoc.id));
+            opCount += 1;
+            await commitIfNeeded(false);
+          }
+        }
+
+        await commitIfNeeded(true);
+        counts[cfg.table] = rows.length;
+      })
+    );
 
     syncState.lastSyncAt = new Date().toISOString();
     syncState.lastCounts = counts;
@@ -224,10 +226,16 @@ async function loadFromFirebaseToSqlite(sqliteDb) {
   const snapshots = {};
   let hasAnyCoreData = false;
 
-  for (const cfg of SYNC_TABLES) {
-    const snap = await getDocs(collection(fsDb, cfg.table));
-    snapshots[cfg.table] = snap.docs.map((d) => d.data());
-    if (['settings', 'plans', 'customers'].includes(cfg.table) && snap.docs.length > 0) {
+  const fetched = await Promise.all(
+    SYNC_TABLES.map(async (cfg) => {
+      const snap = await getDocs(collection(fsDb, cfg.table));
+      return { table: cfg.table, docs: snap.docs.map((d) => d.data()) };
+    })
+  );
+
+  for (const entry of fetched) {
+    snapshots[entry.table] = entry.docs;
+    if (['settings', 'plans', 'customers'].includes(entry.table) && entry.docs.length > 0) {
       hasAnyCoreData = true;
     }
   }

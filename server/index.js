@@ -167,7 +167,7 @@ let lastHydratedAt = 0;
 
 async function ensureDbReady(forceRefresh = false) {
   const now = Date.now();
-  if (!forceRefresh && lastHydratedAt > 0 && now - lastHydratedAt < 3000) {
+  if (!forceRefresh && lastHydratedAt > 0 && now - lastHydratedAt < 15000) {
     return;
   }
   if (!hydratePromise) {
