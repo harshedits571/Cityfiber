@@ -153,8 +153,10 @@ const syncState = {
 };
 
 let syncTimer = null;
+// In-memory cache of last synced docId -> serialized JSON per table so mutations only touch changed docs
+const lastSyncedRowsByTable = {};
 
-async function syncAllToFirebase(sqliteDb) {
+async function syncAllToFirebase(sqliteDb, { force = false } = {}) {
   if (syncState.syncing) return syncState;
   syncState.syncing = true;
   syncState.lastError = null;
@@ -169,41 +171,64 @@ async function syncAllToFirebase(sqliteDb) {
     await Promise.all(
       SYNC_TABLES.map(async (cfg) => {
         const rows = sqliteDb.prepare(`SELECT * FROM ${cfg.table}`).all();
-        const colRef = collection(fsDb, cfg.table);
-        const existingSnap = await getDocs(colRef);
-        const activeIds = new Set();
-
-        let batch = writeBatch(fsDb);
-        let opCount = 0;
-
-        const commitIfNeeded = async (force = false) => {
-          if (opCount >= 400 || (force && opCount > 0)) {
-            await batch.commit();
-            batch = writeBatch(fsDb);
-            opCount = 0;
-          }
-        };
+        const prevMap = !force ? lastSyncedRowsByTable[cfg.table] : null;
+        const nextMap = new Map();
+        const toWrite = [];
+        const toDelete = [];
 
         for (const rawRow of rows) {
           const docId = cfg.getDocId(rawRow, ctx);
-          activeIds.add(docId);
           const payload = cfg.sanitize ? cfg.sanitize(rawRow) : { ...rawRow };
-          payload._synced_at = new Date().toISOString();
-          batch.set(doc(fsDb, cfg.table, docId), payload);
-          opCount += 1;
-          await commitIfNeeded(false);
-        }
-
-        // Remove stale docs deleted from SQLite
-        for (const snapDoc of existingSnap.docs) {
-          if (!activeIds.has(snapDoc.id)) {
-            batch.delete(doc(fsDb, cfg.table, snapDoc.id));
-            opCount += 1;
-            await commitIfNeeded(false);
+          const serialized = JSON.stringify(payload);
+          nextMap.set(docId, serialized);
+          if (!prevMap || prevMap.get(docId) !== serialized) {
+            toWrite.push({ docId, payload });
           }
         }
 
-        await commitIfNeeded(true);
+        if (prevMap) {
+          for (const oldDocId of prevMap.keys()) {
+            if (!nextMap.has(oldDocId)) {
+              toDelete.push(oldDocId);
+            }
+          }
+        } else {
+          const existingSnap = await getDocs(collection(fsDb, cfg.table));
+          for (const snapDoc of existingSnap.docs) {
+            if (!nextMap.has(snapDoc.id)) {
+              toDelete.push(snapDoc.id);
+            }
+          }
+        }
+
+        if (toWrite.length > 0 || toDelete.length > 0) {
+          let batch = writeBatch(fsDb);
+          let opCount = 0;
+
+          const commitIfNeeded = async (flush = false) => {
+            if (opCount >= 400 || (flush && opCount > 0)) {
+              await batch.commit();
+              batch = writeBatch(fsDb);
+              opCount = 0;
+            }
+          };
+
+          const syncedAt = new Date().toISOString();
+          for (const item of toWrite) {
+            batch.set(doc(fsDb, cfg.table, item.docId), { ...item.payload, _synced_at: syncedAt });
+            opCount += 1;
+            await commitIfNeeded(false);
+          }
+          for (const delId of toDelete) {
+            batch.delete(doc(fsDb, cfg.table, delId));
+            opCount += 1;
+            await commitIfNeeded(false);
+          }
+
+          await commitIfNeeded(true);
+        }
+
+        lastSyncedRowsByTable[cfg.table] = nextMap;
         counts[cfg.table] = rows.length;
       })
     );
@@ -229,13 +254,16 @@ async function loadFromFirebaseToSqlite(sqliteDb) {
   const fetched = await Promise.all(
     SYNC_TABLES.map(async (cfg) => {
       const snap = await getDocs(collection(fsDb, cfg.table));
-      return { table: cfg.table, docs: snap.docs.map((d) => d.data()) };
+      return {
+        table: cfg.table,
+        entries: snap.docs.map((d) => ({ id: d.id, data: d.data() })),
+      };
     })
   );
 
   for (const entry of fetched) {
-    snapshots[entry.table] = entry.docs;
-    if (['settings', 'plans', 'customers'].includes(entry.table) && entry.docs.length > 0) {
+    snapshots[entry.table] = entry.entries;
+    if (['settings', 'plans', 'customers'].includes(entry.table) && entry.entries.length > 0) {
       hasAnyCoreData = true;
     }
   }
@@ -248,15 +276,16 @@ async function loadFromFirebaseToSqlite(sqliteDb) {
   sqliteDb.exec('PRAGMA foreign_keys = OFF;');
   try {
     for (const cfg of SYNC_TABLES) {
-      const docs = snapshots[cfg.table] || [];
+      const entries = snapshots[cfg.table] || [];
       const tableCols = sqliteDb
         .prepare(`PRAGMA table_info(${cfg.table})`)
         .all()
         .map((c) => c.name);
       sqliteDb.exec(`DELETE FROM ${cfg.table};`);
 
+      const docMap = new Map();
       let maxId = 0;
-      for (const item of docs) {
+      for (const { id: fsDocId, data: item } of entries) {
         if (cfg.table === 'customer_accounts' && item.password_hash === undefined) {
           item.password_hash = '';
         }
@@ -270,7 +299,11 @@ async function loadFromFirebaseToSqlite(sqliteDb) {
         if (item.id && Number(item.id) > maxId) {
           maxId = Number(item.id);
         }
+        const cleanCopy = {};
+        for (const col of cols) cleanCopy[col] = item[col];
+        docMap.set(fsDocId, JSON.stringify(cleanCopy));
       }
+      lastSyncedRowsByTable[cfg.table] = docMap;
 
       if (tableCols.includes('id') && maxId > 0) {
         try {
@@ -281,7 +314,7 @@ async function loadFromFirebaseToSqlite(sqliteDb) {
           // sqlite_sequence may not exist yet for tables without autoincrement inserts
         }
       }
-      counts[cfg.table] = docs.length;
+      counts[cfg.table] = entries.length;
     }
   } finally {
     sqliteDb.exec('PRAGMA foreign_keys = ON;');

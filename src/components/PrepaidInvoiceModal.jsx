@@ -43,16 +43,38 @@ export default function PrepaidInvoiceModal({ payment, settings = {}, onClose })
   const currency = settings.currency_symbol || '₹';
   const gstEnabled = isGstEnabled(settings);
   const totalAmount = Number(payment.amount || 0);
+  const activationCharge = Number(payment.activation_charge || 0);
   const depositOnBill = Number(payment.deposit_collected || 0);
   const depositReceiptNo = payment.deposit_receipt_no || '';
   const depositOnFile = Number(payment.customer_security_deposit ?? 0);
   const depositStatus = payment.customer_deposit_status || (depositOnBill > 0 ? 'held' : 'not_collected');
   const grandTotalPaid = totalAmount + depositOnBill;
+  const depositLabel =
+    depositOnBill > 0
+      ? 'Collected & Held'
+      : depositStatus === 'held'
+        ? 'Collected & Held'
+        : depositStatus === 'refund_pending'
+          ? 'Refund Pending'
+          : depositStatus === 'refunded'
+            ? 'Refunded'
+            : depositStatus === 'forfeited'
+              ? 'Forfeited'
+              : 'Not collected';
   const taxableAmount = gstEnabled ? +(totalAmount / 1.18).toFixed(2) : +totalAmount.toFixed(2);
+  const planTaxableAmount = Math.max(0, +(taxableAmount - activationCharge).toFixed(2));
   const cgst = gstEnabled ? +((totalAmount - taxableAmount) / 2).toFixed(2) : 0;
   const sgst = gstEnabled ? +(totalAmount - taxableAmount - cgst).toFixed(2) : 0;
   const invoiceNo = `INV-${String(payment.id).padStart(6, '0')}`;
   const invoiceDate = (payment.paid_at || new Date().toISOString()).slice(0, 10);
+  const monthsMatch =
+    String(payment.paid_for_month || '').match(/(\d+)\s*m\b/i) ||
+    String(payment.notes || '').match(/(\d+)\s*month/i) ||
+    String(payment.notes || '').match(/\((\d+)m\)/i);
+  const billingMonths = monthsMatch ? Math.max(1, Number(monthsMatch[1])) : 1;
+  const perMonthTaxable = +(planTaxableAmount / billingMonths).toFixed(2);
+  const perMonthTotal = +(totalAmount / billingMonths).toFixed(2);
+  const monthLabel = billingMonths === 1 ? '1 Month' : `${billingMonths} Months`;
 
   return (
     <div className="fixed inset-0 z-50 bg-slate-950/75 flex items-start justify-center p-3 sm:p-6 overflow-y-auto print:static print:bg-white print:p-0">
@@ -167,7 +189,7 @@ export default function PrepaidInvoiceModal({ payment, settings = {}, onClose })
               <div className="pt-1 border-t border-slate-200 text-[10px]">
                 <span className="text-slate-500">Plan:</span>{' '}
                 <span className="font-semibold text-slate-900">
-                  {payment.plan_name || 'Fiber'} ({payment.speed_mbps || 0} Mbps)
+                  {payment.plan_name || 'Fiber'} ({payment.speed_mbps || 0} Mbps) · {monthLabel}
                 </span>
               </div>
             </div>
@@ -193,9 +215,10 @@ export default function PrepaidInvoiceModal({ payment, settings = {}, onClose })
               <div className="pt-1 border-t border-slate-200 text-[9px] text-slate-600 leading-tight">
                 Deposit:{' '}
                 <strong className="font-mono-num text-slate-900">
-                  {depositOnFile > 0 ? `${currency}${depositOnFile.toLocaleString()}` : `${currency}0`}
+                  {currency}
+                  {(depositOnBill > 0 ? depositOnBill : depositOnFile).toLocaleString()}
                 </strong>{' '}
-                <span className="capitalize">({depositStatus.replace('_', ' ')})</span>
+                <span>({depositLabel})</span>
               </div>
             </div>
           </div>
@@ -239,7 +262,7 @@ export default function PrepaidInvoiceModal({ payment, settings = {}, onClose })
               <span>
                 Security Deposit on File (Non-GST, Refundable):{' '}
                 <strong className="font-mono-num">
-                  {currency} {depositOnFile.toLocaleString()} ({depositStatus.replace('_', ' ')})
+                  {currency} {(depositOnBill > 0 ? depositOnBill : depositOnFile).toLocaleString()} ({depositLabel})
                 </strong>
               </span>
               <span>
@@ -266,13 +289,19 @@ export default function PrepaidInvoiceModal({ payment, settings = {}, onClose })
                 <tbody className="divide-y divide-slate-100">
                   <tr>
                     <td className="py-1">
-                      Prepaid Plan Charges — {payment.plan_name || 'Fiber'} ({payment.speed_mbps || 0} Mbps)
+                      <div className="font-medium text-slate-900">
+                        Prepaid Plan Charges — {payment.plan_name || 'Fiber'} ({payment.speed_mbps || 0} Mbps)
+                      </div>
+                      <div className="text-[10px] text-slate-500 font-mono-num">
+                        {monthLabel} × {currency}
+                        {perMonthTaxable.toFixed(2)}/mo {gstEnabled ? '(excl. GST)' : ''}
+                      </div>
                     </td>
-                    <td className="py-1 text-right font-mono-num">{taxableAmount.toFixed(2)}</td>
+                    <td className="py-1 text-right font-mono-num align-top">{planTaxableAmount.toFixed(2)}</td>
                   </tr>
                   <tr>
                     <td className="py-1">Installation / Activation Charges</td>
-                    <td className="py-1 text-right font-mono-num">0.00</td>
+                    <td className="py-1 text-right font-mono-num">{activationCharge.toFixed(2)}</td>
                   </tr>
                   <tr>
                     <td className="py-1">Data Usage Policy</td>
@@ -291,20 +320,33 @@ export default function PrepaidInvoiceModal({ payment, settings = {}, onClose })
                     <td className="py-1 text-right font-mono-num">{sgst.toFixed(2)}</td>
                   </tr>
                   <tr className="font-bold text-slate-900 bg-slate-100">
-                    <td className="py-1.5 px-1">Plan Charges Total (incl. GST)</td>
-                    <td className="py-1.5 px-1 text-right font-mono-num">
+                    <td className="py-1.5 px-1">
+                      <div>Plan Charges Total {gstEnabled ? '(incl. 18% GST)' : '(No GST)'}</div>
+                      <div className="text-[10px] font-normal text-slate-600 font-mono-num">
+                        {currency}
+                        {perMonthTotal.toFixed(2)}/mo {gstEnabled ? 'incl. GST' : ''} × {monthLabel}
+                      </div>
+                    </td>
+                    <td className="py-1.5 px-1 text-right font-mono-num align-top">
                       {currency} {totalAmount.toFixed(2)}
                     </td>
                   </tr>
                   <tr>
                     <td className="py-1 text-indigo-900">
-                      Refundable Security Deposit (0% GST{' '}
-                      {depositOnBill > 0
-                        ? `· ${depositReceiptNo || 'Collected'}`
-                        : `· ${depositOnFile > 0 ? `${depositStatus.replace('_', ' ')}: ${currency}${depositOnFile.toLocaleString()}` : 'Not Collected'}`}
-                      )
+                      <div>
+                        Refundable Security Deposit (0% GST{' '}
+                        {depositOnBill > 0
+                          ? `· ${depositReceiptNo || 'Collected from customer'}`
+                          : `· ${depositLabel}: ${currency}${depositOnFile.toLocaleString()}`}
+                        )
+                      </div>
+                      {depositOnBill > 0 && (
+                        <div className="text-[10px] text-indigo-700">
+                          Separated from Plan &amp; GST charges (100% refundable on equipment return)
+                        </div>
+                      )}
                     </td>
-                    <td className="py-1 text-right font-mono-num text-indigo-900">
+                    <td className="py-1 text-right font-mono-num text-indigo-900 align-top">
                       {depositOnBill > 0 ? depositOnBill.toFixed(2) : '0.00'}
                     </td>
                   </tr>

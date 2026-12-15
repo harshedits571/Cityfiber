@@ -45,6 +45,20 @@ import { api, getToken, setToken } from '../api';
 import PrepaidInvoiceModal from '../components/PrepaidInvoiceModal.jsx';
 import DepositReceiptModal from '../components/DepositReceiptModal.jsx';
 
+function cleanAadhaar(val) {
+  return String(val || '').replace(/\D/g, '').slice(0, 12);
+}
+
+function getAvailableTenures(plan) {
+  const tiers = plan?.pricing_tiers || {};
+  const available = Object.entries(tiers)
+    .filter(([, price]) => Number(price) > 0)
+    .map(([m]) => Number(m))
+    .filter((m) => Number.isFinite(m) && m > 0)
+    .sort((a, b) => a - b);
+  return available.length > 0 ? available : [1];
+}
+
 function formatWaPhone(phone) {
   const digits = String(phone || '').replace(/[^0-9]/g, '');
   if (!digits) return '';
@@ -69,6 +83,7 @@ function StatusBadge({ status }) {
   const styles = {
     active: 'bg-emerald-50 text-emerald-700 border-emerald-200',
     suspended: 'bg-amber-50 text-amber-700 border-amber-200',
+    kyc_pending: 'bg-amber-50 text-amber-800 border-amber-200',
     disconnected: 'bg-slate-100 text-slate-600 border-slate-200',
     paid: 'bg-emerald-50 text-emerald-700 border-emerald-200',
     pending: 'bg-amber-50 text-amber-700 border-amber-200',
@@ -82,7 +97,7 @@ function StatusBadge({ status }) {
   const cls = styles[status] || 'bg-slate-100 text-slate-700 border-slate-200';
   return (
     <span className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-semibold border capitalize ${cls}`}>
-      {status}
+      {String(status || '').replace('_', ' ')}
     </span>
   );
 }
@@ -149,10 +164,12 @@ export default function AdminPortal({ onNavigateHome }) {
     plan_id: '',
     tenure_months: 1,
     security_deposit: 1500,
+    activation_charge: 0,
     installation_date: new Date().toISOString().slice(0, 10),
     payment_status: 'paid',
     notes: '',
     linked_lead_id: null,
+    linked_customer_id: null,
   });
   const [kycEquipRows, setKycEquipRows] = useState([
     { item_name: 'ONT / Wi-Fi Router', brand_model: '', serial_number: '', quantity: '1', notes: '' },
@@ -172,6 +189,7 @@ export default function AdminPortal({ onNavigateHome }) {
   const [depositReceiptModal, setDepositReceiptModal] = useState(null);
   const [depositActionModal, setDepositActionModal] = useState(null); // null | { action, customer }
   const [reactivateModal, setReactivateModal] = useState(null); // null | customer record
+  const [deleteCustomerModal, setDeleteCustomerModal] = useState(null); // null | customer record
   const [firebaseStatus, setFirebaseStatus] = useState(null);
   const [firebaseSyncing, setFirebaseSyncing] = useState(false);
   const [plans, setPlans] = useState([]);
@@ -347,11 +365,14 @@ export default function AdminPortal({ onNavigateHome }) {
 
   // Lead Actions
   const handleLeadStatusChange = async (leadId, newStatus) => {
+    // Instant optimistic update
+    setLeads((prev) => prev.map((l) => (l.id === leadId ? { ...l, status: newStatus } : l)));
     try {
       await api.updateLead(leadId, { status: newStatus });
       showToast(`Lead marked as ${newStatus}`);
       loadAllData();
     } catch (err) {
+      loadAllData();
       showToast(err.message, 'error');
     }
   };
@@ -367,11 +388,13 @@ export default function AdminPortal({ onNavigateHome }) {
   };
 
   const handleDeleteLead = async (id) => {
+    setLeads((prev) => prev.filter((l) => l.id !== id));
     try {
       await api.deleteLead(id);
       showToast('Lead removed');
       loadAllData();
     } catch (err) {
+      loadAllData();
       showToast(err.message, 'error');
     }
   };
@@ -407,6 +430,7 @@ export default function AdminPortal({ onNavigateHome }) {
   };
 
   const handleSetConnection = async (customer, status) => {
+    setCustomers((prev) => prev.map((c) => (c.id === customer.id ? { ...c, status } : c)));
     try {
       await api.setCustomerConnection(customer.id, status);
       showToast(
@@ -416,6 +440,7 @@ export default function AdminPortal({ onNavigateHome }) {
       );
       loadAllData();
     } catch (err) {
+      loadAllData();
       showToast(err.message, 'error');
     }
   };
@@ -434,16 +459,27 @@ export default function AdminPortal({ onNavigateHome }) {
   };
 
   const handleDeleteCustomer = async (customer) => {
+    setCustomers((prev) => prev.filter((c) => c.id !== customer.id));
     try {
       await api.deleteCustomer(customer.id);
       showToast(`Removed ${customer.name}`);
       loadAllData();
     } catch (err) {
+      loadAllData();
       showToast(err.message, 'error');
     }
   };
 
   const handleViewCustomerDetails = async (customer) => {
+    // Open immediately from already-loaded state (0ms), then hydrate equipment/ledger in background
+    const kycMatch = kycRecords.find((r) => r.id === customer.id);
+    setCustomerDetailModal({
+      customer,
+      payments: payments.filter((p) => p.customer_id === customer.id),
+      equipment: kycMatch?.equipment || [],
+      tickets: tickets.filter((t) => t.customer_id === customer.id),
+      depositLedger: [],
+    });
     try {
       const res = await api.getCustomerDetails(customer.id);
       setCustomerDetailModal(res);
@@ -830,8 +866,45 @@ export default function AdminPortal({ onNavigateHome }) {
     showToast(`Loaded ${lead.name} into On-Site KYC Form`);
   };
 
+  const handleOpenCompleteKyc = (customer) => {
+    const firstPlanId = customer.plan_id
+      ? String(customer.plan_id)
+      : plans[0]?.id
+        ? String(plans[0].id)
+        : '';
+    const selPlan = plans.find((p) => String(p.id) === String(firstPlanId));
+    const avail = getAvailableTenures(selPlan);
+    setKycForm({
+      name: customer.name || '',
+      phone: customer.phone || '',
+      alternate_phone: customer.alternate_phone || '',
+      email: customer.email || '',
+      area: customer.area || '',
+      address: customer.address || '',
+      map_link: '',
+      aadhaar_number: cleanAadhaar(customer.aadhaar_number || ''),
+      kyc_verified: true,
+      plan_id: firstPlanId,
+      tenure_months: avail[0] || 1,
+      security_deposit: customer.security_deposit ?? 1500,
+      activation_charge: 0,
+      installation_date: customer.installation_date || new Date().toISOString().slice(0, 10),
+      payment_status: 'paid',
+      notes: customer.notes || '',
+      linked_lead_id: null,
+      linked_customer_id: customer.id,
+    });
+    setTab('kyc');
+    setKycSubTab('form');
+  };
+
   const handleSaveKycOnboarding = async (e, { openPayment = false } = {}) => {
     if (e && e.preventDefault) e.preventDefault();
+    const aadhaarDigits = cleanAadhaar(kycForm.aadhaar_number);
+    if (!/^\d{12}$/.test(aadhaarDigits)) {
+      showToast('Aadhaar card number must be exactly 12 digits.', 'error');
+      return;
+    }
     setKycSaving(true);
     try {
       const selectedPlanId = kycForm.plan_id || (plans[0]?.id ? String(plans[0].id) : '');
@@ -842,7 +915,9 @@ export default function AdminPortal({ onNavigateHome }) {
       const planBaseTotal = monthlyBase * months;
       const gstOn = isGstEnabled(settings);
       const gstRateVal = getGstRate(settings);
-      const planWithGst = calcWithGst(planBaseTotal, gstOn, gstRateVal);
+      const activationAmt = Math.max(0, Number(kycForm.activation_charge || 0));
+      const taxableBase = planBaseTotal + activationAmt;
+      const planWithGst = calcWithGst(taxableBase, gstOn, gstRateVal);
       const depositAmt = Number(kycForm.security_deposit || 0);
       const totalCollectible = planWithGst + depositAmt;
 
@@ -856,38 +931,70 @@ export default function AdminPortal({ onNavigateHome }) {
         .join(' | ');
 
       const shouldCollectNow = openPayment;
-      const res = await api.createCustomer({
-        name: kycForm.name,
-        phone: kycForm.phone,
-        alternate_phone: kycForm.alternate_phone,
-        email: kycForm.email,
-        area: kycForm.area,
-        address: kycForm.address,
-        plan_id: selectedPlanId ? Number(selectedPlanId) : null,
-        status: 'active',
-        payment_status: shouldCollectNow ? 'pending' : kycForm.payment_status,
-        amount_due: shouldCollectNow
-          ? totalCollectible
-          : kycForm.payment_status === 'paid'
-            ? 0
-            : totalCollectible,
-        next_due_date:
-          !shouldCollectNow && kycForm.payment_status === 'paid'
-            ? nextMonth.toISOString().slice(0, 10)
-            : kycForm.installation_date || new Date().toISOString().slice(0, 10),
-        aadhaar_number: kycForm.aadhaar_number,
-        kyc_verified: kycForm.kyc_verified,
-        security_deposit: depositAmt,
-        installation_date: kycForm.installation_date,
-        notes: combinedNotes,
-        equipment: kycEquipRows.filter((r) => r.item_name && r.item_name.trim()),
-      });
+      const equipPayload = kycEquipRows.filter((r) => r.item_name && r.item_name.trim());
+      const nextDueVal =
+        !shouldCollectNow && kycForm.payment_status === 'paid'
+          ? nextMonth.toISOString().slice(0, 10)
+          : kycForm.installation_date || new Date().toISOString().slice(0, 10);
+
+      let savedCustomer = null;
+      if (kycForm.linked_customer_id) {
+        const res = await api.updateCustomerKyc(kycForm.linked_customer_id, {
+          name: kycForm.name,
+          phone: kycForm.phone,
+          alternate_phone: kycForm.alternate_phone,
+          email: kycForm.email,
+          area: kycForm.area,
+          address: kycForm.address,
+          plan_id: selectedPlanId ? Number(selectedPlanId) : null,
+          status: 'active',
+          payment_status: shouldCollectNow ? 'pending' : kycForm.payment_status,
+          amount_due: shouldCollectNow
+            ? totalCollectible
+            : kycForm.payment_status === 'paid'
+              ? 0
+              : totalCollectible,
+          next_due_date: nextDueVal,
+          aadhaar_number: kycForm.aadhaar_number,
+          kyc_verified: true,
+          security_deposit: depositAmt,
+          installation_date: kycForm.installation_date,
+          notes: combinedNotes,
+          equipment: equipPayload,
+        });
+        savedCustomer = res.customer;
+      } else {
+        const res = await api.createCustomer({
+          name: kycForm.name,
+          phone: kycForm.phone,
+          alternate_phone: kycForm.alternate_phone,
+          email: kycForm.email,
+          area: kycForm.area,
+          address: kycForm.address,
+          plan_id: selectedPlanId ? Number(selectedPlanId) : null,
+          status: 'active',
+          payment_status: shouldCollectNow ? 'pending' : kycForm.payment_status,
+          amount_due: shouldCollectNow
+            ? totalCollectible
+            : kycForm.payment_status === 'paid'
+              ? 0
+              : totalCollectible,
+          next_due_date: nextDueVal,
+          aadhaar_number: kycForm.aadhaar_number,
+          kyc_verified: kycForm.kyc_verified,
+          security_deposit: depositAmt,
+          installation_date: kycForm.installation_date,
+          notes: combinedNotes,
+          equipment: equipPayload,
+        });
+        savedCustomer = res.customer;
+      }
 
       if (kycForm.linked_lead_id) {
         await api.updateLead(kycForm.linked_lead_id, { status: 'converted' }).catch(() => {});
       }
 
-      showToast(`Saved ${res.customer.name} (${res.customer.customer_code})!`);
+      showToast(`Saved ${savedCustomer.name} (${savedCustomer.customer_code})!`);
       setKycForm({
         name: '',
         phone: '',
@@ -901,10 +1008,12 @@ export default function AdminPortal({ onNavigateHome }) {
         plan_id: plans[0]?.id ? String(plans[0].id) : '',
         tenure_months: 1,
         security_deposit: 1500,
+        activation_charge: 0,
         installation_date: new Date().toISOString().slice(0, 10),
         payment_status: 'paid',
         notes: '',
         linked_lead_id: null,
+        linked_customer_id: null,
       });
       setKycEquipRows([
         { item_name: 'ONT / Wi-Fi Router', brand_model: '', serial_number: '', quantity: '1', notes: '' },
@@ -915,21 +1024,24 @@ export default function AdminPortal({ onNavigateHome }) {
 
       if (shouldCollectNow) {
         setPaymentModal({
-          ...res.customer,
+          ...savedCustomer,
           plan_name: selectedPlanObj?.name || 'Fiber Plan',
           plan_price: monthlyBase,
           amount_due: totalCollectible,
           _collectionBreakdown: {
             months,
             planBaseTotal,
+            activationAmt,
             planWithGst,
-            gstAmount: Math.max(0, planWithGst - planBaseTotal),
+            gstAmount: Math.max(0, planWithGst - taxableBase),
             depositAmt,
             totalCollectible,
             gstEnabled: gstOn,
             gstRate: gstRateVal,
           },
         });
+      } else {
+        setKycSubTab('records');
       }
     } catch (err) {
       showToast(err.message, 'error');
@@ -1875,7 +1987,13 @@ export default function AdminPortal({ onNavigateHome }) {
                         )}
                         {c.upcoming_plan_id && (
                           <div className="mt-1 inline-block text-[10px] font-semibold px-2 py-0.5 rounded bg-indigo-50 text-indigo-700 border border-indigo-200">
-                            Next: {c.upcoming_speed_mbps} Mbps ({c.upcoming_plan_paid ? `Paid ${c.upcoming_plan_months}m` : 'On renewal'})
+                            Next: {c.upcoming_speed_mbps} Mbps · {c.upcoming_plan_months || 1}m (
+                            {c.upcoming_plan_paid
+                              ? `Paid ${c.upcoming_plan_months || 1}m`
+                              : c.upcoming_total > 0
+                                ? `Collect ${currency}${Number(c.upcoming_total).toLocaleString()} on renewal`
+                                : 'On renewal'}
+                            )
                           </div>
                         )}
                       </div>
@@ -1925,6 +2043,14 @@ export default function AdminPortal({ onNavigateHome }) {
                             title="Reactivate this cancelled connection with a fresh plan & due date"
                           >
                             Reactivate
+                          </button>
+                        ) : !c.kyc_verified || c.status === 'kyc_pending' ? (
+                          <button
+                            onClick={() => handleOpenCompleteKyc(c)}
+                            className="bg-amber-600 hover:bg-amber-700 text-white text-xs font-semibold px-3 py-1.5 rounded-lg cursor-pointer"
+                            title="Complete Aadhaar KYC, plan, equipment & payment before activating"
+                          >
+                            Complete KYC
                           </button>
                         ) : (
                           <>
@@ -1996,9 +2122,9 @@ export default function AdminPortal({ onNavigateHome }) {
                           <Edit3 className="w-4 h-4" />
                         </button>
                         <button
-                          onClick={() => handleDeleteCustomer(c)}
+                          onClick={() => setDeleteCustomerModal(c)}
                           className="p-1.5 text-slate-400 hover:text-rose-600 rounded-lg cursor-pointer"
-                          title="Delete"
+                          title="Delete customer"
                         >
                           <Trash2 className="w-4 h-4" />
                         </button>
@@ -2055,7 +2181,7 @@ export default function AdminPortal({ onNavigateHome }) {
                           {c.speed_mbps && (
                             <div className="text-xs text-slate-500 font-mono-num">
                               {c.speed_mbps} Mbps · {currency}
-                              {c.plan_price}/mo
+                              {c.plan_price}/mo{Number(c.billing_months || 1) > 1 ? ` · ${c.billing_months}m cycle` : ''}
                             </div>
                           )}
                           {c.upcoming_plan_id && (
@@ -2069,7 +2195,13 @@ export default function AdminPortal({ onNavigateHome }) {
                               {c.days_until_due !== null && c.days_until_due <= 5
                                 ? `Upgrade soon (${c.days_until_due <= 0 ? 'Today' : `${c.days_until_due}d`}): `
                                 : 'Next: '}
-                              {c.upcoming_speed_mbps} Mbps ({c.upcoming_plan_paid ? `Paid ${c.upcoming_plan_months}m` : 'On renewal'})
+                              {c.upcoming_speed_mbps} Mbps · {c.upcoming_plan_months || 1}m (
+                              {c.upcoming_plan_paid
+                                ? `Paid ${c.upcoming_plan_months || 1}m`
+                                : c.upcoming_total > 0
+                                  ? `Collect ${currency}${Number(c.upcoming_total).toLocaleString()} on renewal`
+                                  : 'On renewal'}
+                              )
                             </div>
                           )}
                         </td>
@@ -2135,6 +2267,14 @@ export default function AdminPortal({ onNavigateHome }) {
                               title="Reactivate this cancelled connection with a fresh plan & due date"
                             >
                               Reactivate
+                            </button>
+                          ) : !c.kyc_verified || c.status === 'kyc_pending' ? (
+                            <button
+                              onClick={() => handleOpenCompleteKyc(c)}
+                              className="bg-amber-600 hover:bg-amber-700 text-white text-xs font-semibold px-3 py-1.5 rounded-lg cursor-pointer"
+                              title="Complete Aadhaar KYC, plan, equipment & payment before activating"
+                            >
+                              Complete KYC
                             </button>
                           ) : (
                             <>
@@ -2203,7 +2343,7 @@ export default function AdminPortal({ onNavigateHome }) {
                             <Edit3 className="w-4 h-4" />
                           </button>
                           <button
-                            onClick={() => handleDeleteCustomer(c)}
+                            onClick={() => setDeleteCustomerModal(c)}
                             className="p-1.5 text-slate-400 hover:text-rose-600 rounded-lg cursor-pointer"
                             title="Delete customer"
                           >
@@ -3689,6 +3829,20 @@ export default function AdminPortal({ onNavigateHome }) {
                 onSubmit={(e) => handleSaveKycOnboarding(e, { openPayment: true })}
                 className="bg-white border border-slate-200 rounded-2xl p-5 sm:p-8 shadow-sm space-y-6"
               >
+                {kycForm.linked_customer_id && (
+                  <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-900 flex items-center justify-between gap-2">
+                    <span>
+                      <strong>Completing KYC for Existing Customer:</strong> Fill 12-digit Aadhaar, Plan, Tenure, Security Deposit &amp; Equipment, then click Save to activate.
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setKycForm((prev) => ({ ...prev, linked_customer_id: null }))}
+                      className="text-amber-800 underline cursor-pointer shrink-0"
+                    >
+                      New Customer Instead
+                    </button>
+                  </div>
+                )}
                 {kycForm.linked_lead_id && (
                   <div className="p-3 rounded-xl bg-indigo-50 border border-indigo-200 text-xs text-indigo-900 flex items-center justify-between gap-2">
                     <span>
@@ -3749,14 +3903,18 @@ export default function AdminPortal({ onNavigateHome }) {
                     </div>
                     <div>
                       <label className="block text-xs font-semibold text-slate-600 mb-1">
-                        Aadhaar Card Number *
+                        Aadhaar Card Number (12 digits) *
                       </label>
                       <input
                         type="text"
+                        inputMode="numeric"
+                        maxLength={12}
+                        pattern="\d{12}"
+                        title="Enter exact 12-digit Aadhaar number"
                         required
                         value={kycForm.aadhaar_number}
-                        onChange={(e) => setKycForm({ ...kycForm, aadhaar_number: e.target.value })}
-                        placeholder="XXXX XXXX XXXX"
+                        onChange={(e) => setKycForm({ ...kycForm, aadhaar_number: cleanAadhaar(e.target.value) })}
+                        placeholder="12-digit Aadhaar number"
                         className="w-full rounded-xl border border-slate-300 px-3.5 py-2.5 font-mono-num"
                       />
                     </div>
@@ -3848,7 +4006,7 @@ export default function AdminPortal({ onNavigateHome }) {
                   <div className="text-sm font-bold text-slate-900 border-b border-slate-100 pb-2">
                     3. Plan, Tenure &amp; Security Deposit
                   </div>
-                  <div className="grid sm:grid-cols-2 lg:grid-cols-4 gap-4 text-sm">
+                  <div className="grid sm:grid-cols-2 lg:grid-cols-5 gap-4 text-sm">
                     <div>
                       <label className="block text-xs font-semibold text-slate-600 mb-1">
                         Broadband Plan *
@@ -3856,7 +4014,15 @@ export default function AdminPortal({ onNavigateHome }) {
                       <select
                         required
                         value={kycForm.plan_id || (plans[0]?.id ? String(plans[0].id) : '')}
-                        onChange={(e) => setKycForm({ ...kycForm, plan_id: e.target.value })}
+                        onChange={(e) => {
+                          const nextPlanId = e.target.value;
+                          const nextPlan = plans.find((p) => String(p.id) === String(nextPlanId));
+                          const avail = getAvailableTenures(nextPlan);
+                          const nextTenure = avail.includes(Number(kycForm.tenure_months))
+                            ? Number(kycForm.tenure_months)
+                            : avail[0];
+                          setKycForm({ ...kycForm, plan_id: nextPlanId, tenure_months: nextTenure });
+                        }}
                         className="w-full rounded-xl border border-slate-300 px-3.5 py-2.5 bg-white"
                       >
                         {plans.map((p) => (
@@ -3871,16 +4037,27 @@ export default function AdminPortal({ onNavigateHome }) {
                       <label className="block text-xs font-semibold text-slate-600 mb-1">
                         Plan Tenure
                       </label>
-                      <select
-                        value={kycForm.tenure_months || 1}
-                        onChange={(e) => setKycForm({ ...kycForm, tenure_months: Number(e.target.value) })}
-                        className="w-full rounded-xl border border-slate-300 px-3.5 py-2.5 bg-white"
-                      >
-                        <option value={1}>1 Month</option>
-                        <option value={3}>3 Months</option>
-                        <option value={6}>6 Months</option>
-                        <option value={12}>12 Months</option>
-                      </select>
+                      {(() => {
+                        const selId = kycForm.plan_id || (plans[0]?.id ? String(plans[0].id) : '');
+                        const selPlan = plans.find((p) => String(p.id) === String(selId));
+                        const avail = getAvailableTenures(selPlan);
+                        const curTenure = avail.includes(Number(kycForm.tenure_months))
+                          ? Number(kycForm.tenure_months)
+                          : avail[0];
+                        return (
+                          <select
+                            value={curTenure}
+                            onChange={(e) => setKycForm({ ...kycForm, tenure_months: Number(e.target.value) })}
+                            className="w-full rounded-xl border border-slate-300 px-3.5 py-2.5 bg-white"
+                          >
+                            {avail.map((m) => (
+                              <option key={m} value={m}>
+                                {m === 1 ? '1 Month' : `${m} Months`}
+                              </option>
+                            ))}
+                          </select>
+                        );
+                      })()}
                     </div>
                     <div>
                       <label className="block text-xs font-semibold text-slate-600 mb-1">
@@ -3891,6 +4068,20 @@ export default function AdminPortal({ onNavigateHome }) {
                         value={kycForm.security_deposit}
                         onChange={(e) =>
                           setKycForm({ ...kycForm, security_deposit: Number(e.target.value) })
+                        }
+                        className="w-full rounded-xl border border-slate-300 px-3.5 py-2.5 font-mono-num"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-600 mb-1">
+                        Activation Charge ({currency})
+                      </label>
+                      <input
+                        type="number"
+                        min="0"
+                        value={kycForm.activation_charge ?? 0}
+                        onChange={(e) =>
+                          setKycForm({ ...kycForm, activation_charge: Math.max(0, Number(e.target.value)) })
                         }
                         className="w-full rounded-xl border border-slate-300 px-3.5 py-2.5 font-mono-num"
                       />
@@ -3920,16 +4111,24 @@ export default function AdminPortal({ onNavigateHome }) {
                     const planBase = monthlyBase * months;
                     const gstOn = isGstEnabled(settings);
                     const gstRateVal = getGstRate(settings);
-                    const planWithGst = calcWithGst(planBase, gstOn, gstRateVal);
-                    const gstAmt = Math.max(0, planWithGst - planBase);
+                    const actAmt = Math.max(0, Number(kycForm.activation_charge || 0));
+                    const taxableBase = planBase + actAmt;
+                    const planWithGst = calcWithGst(taxableBase, gstOn, gstRateVal);
+                    const gstAmt = Math.max(0, planWithGst - taxableBase);
                     const dep = Number(kycForm.security_deposit || 0);
                     const grandTotal = planWithGst + dep;
                     return (
-                      <div className="p-4 rounded-xl bg-slate-50 border border-slate-200 grid sm:grid-cols-4 gap-3 text-xs">
+                      <div className="p-4 rounded-xl bg-slate-50 border border-slate-200 grid grid-cols-2 sm:grid-cols-5 gap-3 text-xs">
                         <div>
                           <div className="text-slate-500">Plan ({months}m base)</div>
                           <div className="font-bold font-mono-num text-slate-900 mt-0.5">
                             {currency}{planBase.toLocaleString()}
+                          </div>
+                        </div>
+                        <div>
+                          <div className="text-slate-500">Activation</div>
+                          <div className="font-bold font-mono-num text-slate-900 mt-0.5">
+                            {currency}{actAmt.toLocaleString()}
                           </div>
                         </div>
                         <div>
@@ -4010,7 +4209,7 @@ export default function AdminPortal({ onNavigateHome }) {
                               copy[idx].brand_model = e.target.value;
                               setKycEquipRows(copy);
                             }}
-                            placeholder="Brand / Model (e.g. Syrotech)"
+                            placeholder={row.item_name === 'Other Accessory' ? 'Name / Model' : 'Brand / Model'}
                             className="w-full rounded-lg border border-slate-300 px-2.5 py-2 bg-white"
                           />
                         </div>
@@ -4146,11 +4345,11 @@ export default function AdminPortal({ onNavigateHome }) {
 
                       <div className="flex flex-wrap items-center gap-2">
                         <button
-                          onClick={() => setKycModal(rec)}
+                          onClick={() => handleOpenCompleteKyc(rec)}
                           className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-700 hover:text-indigo-700 border border-slate-200 hover:border-indigo-200 px-3 py-2 rounded-lg cursor-pointer"
                         >
                           <Edit3 className="w-3.5 h-3.5" />
-                          Edit KYC &amp; Details
+                          {rec.kyc_verified ? 'Edit Full KYC & Plan' : 'Complete KYC'}
                         </button>
                         <button
                           onClick={() => setEquipModal(rec)}
@@ -5340,7 +5539,7 @@ export default function AdminPortal({ onNavigateHome }) {
           }}
           onEditKyc={(cust) => {
             setCustomerDetailModal(null);
-            setKycModal(cust);
+            handleOpenCompleteKyc(cust);
           }}
           onIssueEquipment={(cust) => {
             setCustomerDetailModal(null);
@@ -5419,6 +5618,18 @@ export default function AdminPortal({ onNavigateHome }) {
           onConfirm={(payload) => handleReactivateCustomer(reactivateModal.id, payload)}
         />
       )}
+
+      {deleteCustomerModal && (
+        <DeleteCustomerModal
+          customer={deleteCustomerModal}
+          onClose={() => setDeleteCustomerModal(null)}
+          onConfirm={async () => {
+            const target = deleteCustomerModal;
+            setDeleteCustomerModal(null);
+            await handleDeleteCustomer(target);
+          }}
+        />
+      )}
     </div>
   );
 }
@@ -5433,11 +5644,12 @@ function CustomerModal({ mode, initial, plans, settings, currency, onClose, onSa
     area: initial.area || '',
     address: initial.address || '',
     plan_id: initial.plan_id ? String(initial.plan_id) : '',
-    status: initial.status || 'active',
+    status: initial.status || (mode === 'create' ? 'kyc_pending' : 'active'),
     payment_status: initial.payment_status || 'pending',
-    amount_due: initial.amount_due ?? 0,
+    amount_due: mode === 'create' ? 0 : (initial.amount_due ?? 0),
     next_due_date: initial.next_due_date || new Date().toISOString().slice(0, 10),
     aadhaar_number: initial.aadhaar_number || '',
+    kyc_verified: mode === 'create' ? false : Boolean(initial.kyc_verified),
     security_deposit: initial.security_deposit ?? 1500,
     notes: initial.notes || '',
   });
@@ -5524,94 +5736,109 @@ function CustomerModal({ mode, initial, plans, settings, currency, onClose, onSa
             />
           </div>
 
-          <div className="grid grid-cols-2 gap-3">
-            <div>
-              <label className="block text-xs font-semibold text-slate-600 mb-1">Active Plan</label>
-              <select
-                value={form.plan_id}
-                onChange={(e) => handlePlanChange(e.target.value)}
-                className="w-full rounded-xl border border-slate-300 px-3 py-2 bg-white"
-              >
-                <option value="">No Plan</option>
-                {plans.map((p) => (
-                  <option key={p.id} value={p.id}>
-                    {p.name} ({currency}
-                    {p.price})
-                  </option>
-                ))}
-              </select>
+          {mode === 'create' ? (
+            <div className="p-3.5 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-900 leading-relaxed">
+              <strong>KYC Pending Flow:</strong> Adding a customer here saves them as <strong>KYC Pending</strong>. They cannot be activated or billed until you complete their 12-digit Aadhaar, plan, tenure, security deposit, and equipment under <strong>KYC &amp; Equipment</strong>.
             </div>
-            <div>
-              <label className="block text-xs font-semibold text-slate-600 mb-1">Connection Status</label>
-              <select
-                value={form.status}
-                onChange={(e) => setForm({ ...form, status: e.target.value })}
-                className="w-full rounded-xl border border-slate-300 px-3 py-2 bg-white"
-              >
-                <option value="active">Active</option>
-                <option value="suspended">Suspended</option>
-                <option value="disconnected">Disconnected</option>
-              </select>
-            </div>
-          </div>
+          ) : (
+            <>
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-600 mb-1">Active Plan</label>
+                  <select
+                    value={form.plan_id}
+                    onChange={(e) => handlePlanChange(e.target.value)}
+                    className="w-full rounded-xl border border-slate-300 px-3 py-2 bg-white"
+                  >
+                    <option value="">No Plan</option>
+                    {plans.map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {p.name} ({currency}
+                        {p.price})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-600 mb-1">Connection Status</label>
+                  <select
+                    value={form.status}
+                    onChange={(e) => setForm({ ...form, status: e.target.value })}
+                    className="w-full rounded-xl border border-slate-300 px-3 py-2 bg-white"
+                  >
+                    <option value="kyc_pending">KYC Pending</option>
+                    <option value="active">Active</option>
+                    <option value="suspended">Suspended</option>
+                    <option value="disconnected">Disconnected</option>
+                  </select>
+                </div>
+              </div>
 
-          <div className="grid grid-cols-3 gap-3">
-            <div>
-              <label className="block text-xs font-semibold text-slate-600 mb-1">Payment Status</label>
-              <select
-                value={form.payment_status}
-                onChange={(e) => setForm({ ...form, payment_status: e.target.value })}
-                className="w-full rounded-xl border border-slate-300 px-3 py-2 bg-white"
-              >
-                <option value="paid">Paid</option>
-                <option value="pending">Pending</option>
-                <option value="overdue">Overdue</option>
-              </select>
-            </div>
-            <div>
-              <label className="block text-xs font-semibold text-slate-600 mb-1">Amount Due</label>
-              <input
-                type="number"
-                value={form.amount_due}
-                onChange={(e) => setForm({ ...form, amount_due: Number(e.target.value) })}
-                className="w-full rounded-xl border border-slate-300 px-3 py-2 font-mono-num"
-              />
-            </div>
-            <div>
-              <label className="block text-xs font-semibold text-slate-600 mb-1">Next Due Date</label>
-              <input
-                type="date"
-                value={form.next_due_date}
-                onChange={(e) => setForm({ ...form, next_due_date: e.target.value })}
-                className="w-full rounded-xl border border-slate-300 px-3 py-2 font-mono-num"
-              />
-            </div>
-          </div>
+              <div className="grid grid-cols-3 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-600 mb-1">Payment Status</label>
+                  <select
+                    value={form.payment_status}
+                    onChange={(e) => setForm({ ...form, payment_status: e.target.value })}
+                    className="w-full rounded-xl border border-slate-300 px-3 py-2 bg-white"
+                  >
+                    <option value="paid">Paid</option>
+                    <option value="pending">Pending</option>
+                    <option value="overdue">Overdue</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-600 mb-1">Amount Due</label>
+                  <input
+                    type="number"
+                    value={form.amount_due}
+                    onChange={(e) => setForm({ ...form, amount_due: Number(e.target.value) })}
+                    className="w-full rounded-xl border border-slate-300 px-3 py-2 font-mono-num"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-600 mb-1">Next Due Date</label>
+                  <input
+                    type="date"
+                    value={form.next_due_date}
+                    onChange={(e) => setForm({ ...form, next_due_date: e.target.value })}
+                    className="w-full rounded-xl border border-slate-300 px-3 py-2 font-mono-num"
+                  />
+                </div>
+              </div>
 
-          <div className="grid grid-cols-2 gap-3">
-            <div>
-              <label className="block text-xs font-semibold text-slate-600 mb-1">
-                Aadhaar Number
-              </label>
-              <input
-                value={form.aadhaar_number}
-                onChange={(e) => setForm({ ...form, aadhaar_number: e.target.value })}
-                placeholder="1234 5678 9012"
-                className="w-full rounded-xl border border-slate-300 px-3 py-2 font-mono-num"
-              />
-            </div>
-            <div>
-              <label className="block text-xs font-semibold text-slate-600 mb-1">
-                Security Deposit ({currency})
-              </label>
-              <input
-                type="number"
-                value={form.security_deposit}
-                onChange={(e) => setForm({ ...form, security_deposit: Number(e.target.value) })}
-                className="w-full rounded-xl border border-slate-300 px-3 py-2 font-mono-num"
-              />
-            </div>
-          </div>
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-600 mb-1">
+                    Aadhaar Number (12 digits) *
+                  </label>
+                  <input
+                    type="text"
+                    inputMode="numeric"
+                    maxLength={12}
+                    pattern="\d{12}"
+                    title="Enter exact 12-digit Aadhaar number"
+                    required
+                    value={form.aadhaar_number}
+                    onChange={(e) => setForm({ ...form, aadhaar_number: cleanAadhaar(e.target.value) })}
+                    placeholder="12-digit Aadhaar number"
+                    className="w-full rounded-xl border border-slate-300 px-3 py-2 font-mono-num"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-600 mb-1">
+                    Security Deposit ({currency})
+                  </label>
+                  <input
+                    type="number"
+                    value={form.security_deposit}
+                    onChange={(e) => setForm({ ...form, security_deposit: Number(e.target.value) })}
+                    className="w-full rounded-xl border border-slate-300 px-3 py-2 font-mono-num"
+                  />
+                </div>
+              </div>
+            </>
+          )}
 
           <div className="pt-3 flex justify-end gap-2">
             <button
@@ -5637,13 +5864,49 @@ function CustomerModal({ mode, initial, plans, settings, currency, onClose, onSa
 function PaymentModal({ customer, settings, currency, onClose, onSubmit }) {
   const gstEnabledDefault = isGstEnabled(settings);
   const gstRate = getGstRate(settings);
-  const basePlanPrice = Number(customer.plan_price || 0);
-  const baseDue = Number(customer.amount_due) > 0 ? Number(customer.amount_due) : basePlanPrice;
   const breakdown = customer._collectionBreakdown || null;
+  const cycleMonths = breakdown ? breakdown.months : Math.max(1, Number(customer.billing_months || 1));
+  const parsedTiers = (() => {
+    try {
+      return typeof customer.plan_pricing_tiers === 'string'
+        ? JSON.parse(customer.plan_pricing_tiers || '{}')
+        : (customer.plan_pricing_tiers || {});
+    } catch {
+      return {};
+    }
+  })();
+  const tierMonthlyRate = Number(parsedTiers[String(cycleMonths)] ?? customer.plan_price ?? 0);
+  const basePlanPrice = tierMonthlyRate * cycleMonths;
+  const rawDue = Number(customer.amount_due || 0);
+
+  const pendingDeposit =
+    customer.deposit_status === 'not_collected' &&
+    Number(customer.security_deposit || 0) > 0 &&
+    rawDue >= Number(customer.security_deposit || 0)
+      ? Number(customer.security_deposit || 0)
+      : 0;
+  const duePlanPart = rawDue > 0 ? Math.max(0, rawDue - pendingDeposit) : basePlanPrice;
+  const dueAlreadyHasGst =
+    rawDue > 0 &&
+    gstEnabledDefault &&
+    basePlanPrice > 0 &&
+    Math.abs(duePlanPart - calcWithGst(basePlanPrice, true, gstRate)) <= 2;
+
+  const flatPlanAmount = dueAlreadyHasGst
+    ? basePlanPrice
+    : rawDue > 0 && gstEnabledDefault && pendingDeposit > 0
+      ? Math.round(duePlanPart / (1 + gstRate / 100))
+      : rawDue > 0
+        ? duePlanPart
+        : basePlanPrice;
+
+  const totalWithGst = calcWithGst(flatPlanAmount, true, gstRate) + pendingDeposit;
+  const totalWithoutGst = Math.round(flatPlanAmount) + pendingDeposit;
+
   const [withGst, setWithGst] = useState(gstEnabledDefault);
   const [amount, setAmount] = useState(() => {
-    if (Number(customer.amount_due) > 0) return Number(customer.amount_due);
-    return calcWithGst(basePlanPrice, gstEnabledDefault, gstRate);
+    if (breakdown) return Number(breakdown.totalCollectible || rawDue);
+    return gstEnabledDefault ? totalWithGst : totalWithoutGst;
   });
   const [method, setMethod] = useState('UPI');
   const [reference, setReference] = useState('');
@@ -5671,12 +5934,7 @@ function PaymentModal({ customer, settings, currency, onClose, onSubmit }) {
 
   const handleToggleGst = (nextWithGst) => {
     setWithGst(nextWithGst);
-    const refBase = basePlanPrice > 0 && Number(customer.amount_due) <= 0 ? basePlanPrice : baseDue;
-    if (nextWithGst) {
-      setAmount(calcWithGst(refBase, true, gstRate));
-    } else {
-      setAmount(Math.round(refBase));
-    }
+    setAmount(nextWithGst ? totalWithGst : totalWithoutGst);
   };
 
   return (
@@ -5699,12 +5957,24 @@ function PaymentModal({ customer, settings, currency, onClose, onSubmit }) {
             Plan: {customer.plan_name || 'Custom'} ({currency}{basePlanPrice}/mo) · Due: {currency}
             {customer.amount_due}
           </div>
-          {breakdown && (
+          {(breakdown || pendingDeposit > 0) && (
             <div className="pt-1.5 mt-1.5 border-t border-slate-200 text-[11px] text-slate-700 font-mono-num">
-              Plan ({breakdown.months}m): {currency}{breakdown.planBaseTotal}
-              {breakdown.gstEnabled ? ` + GST (${breakdown.gstRate}%): ${currency}${breakdown.gstAmount}` : ''}
-              {` + Deposit: ${currency}${breakdown.depositAmt} = `}
-              <strong className="text-indigo-700">{currency}{breakdown.totalCollectible}</strong>
+              {breakdown ? (
+                <>
+                  Plan ({breakdown.months}m): {currency}{breakdown.planBaseTotal}
+                  {Number(breakdown.activationAmt || 0) > 0 ? ` + Activation: ${currency}${breakdown.activationAmt}` : ''}
+                  {breakdown.gstEnabled ? ` + GST (${breakdown.gstRate}%): ${currency}${breakdown.gstAmount}` : ''}
+                  {` + Deposit: ${currency}${breakdown.depositAmt} = `}
+                  <strong className="text-indigo-700">{currency}{breakdown.totalCollectible}</strong>
+                </>
+              ) : (
+                <>
+                  Plan ({withGst ? `incl. ${gstRate}% GST` : 'Flat'}): {currency}
+                  {Math.max(0, Number(amount || 0) - pendingDeposit)}
+                  {` + Security Deposit: ${currency}${pendingDeposit} = `}
+                  <strong className="text-indigo-700">{currency}{Number(amount || 0)}</strong>
+                </>
+              )}
             </div>
           )}
         </div>
@@ -5785,13 +6055,18 @@ function PaymentModal({ customer, settings, currency, onClose, onSubmit }) {
           onSubmit={(e) => {
             e.preventDefault();
             const totalEntered = Number(amount);
-            const depPart = breakdown ? Math.min(totalEntered, Number(breakdown.depositAmt || 0)) : 0;
-            const planPart = breakdown ? Math.max(0, totalEntered - depPart) : totalEntered;
+            const expectedDeposit = breakdown ? Number(breakdown.depositAmt || 0) : pendingDeposit;
+            const depPart =
+              expectedDeposit > 0 && totalEntered > expectedDeposit
+                ? expectedDeposit
+                : 0;
+            const planPart = Math.max(0, totalEntered - depPart);
             onSubmit({
               customer_id: customer.id,
               amount: planPart > 0 ? planPart : totalEntered,
               deposit_amount: planPart > 0 ? depPart : 0,
-              tenure_months: breakdown ? breakdown.months : 1,
+              activation_charge: breakdown ? Number(breakdown.activationAmt || 0) : 0,
+              tenure_months: cycleMonths,
               method,
               reference,
               notes,
@@ -6503,24 +6778,41 @@ function CustomerDetailModal({
                     </td>
                   </tr>
                 ) : (
-                  payments.map((p) => (
-                    <tr key={p.id}>
-                      <td className="px-4 py-2.5 font-mono-num text-slate-600">
-                        {p.paid_at.slice(0, 10)}
-                      </td>
-                      <td className="px-4 py-2.5 font-medium text-slate-900">
-                        {p.plan_name || '—'}
-                      </td>
-                      <td className="px-4 py-2.5">{p.method}</td>
-                      <td className="px-4 py-2.5 font-mono-num text-slate-500">
-                        {p.reference || '—'}
-                      </td>
-                      <td className="px-4 py-2.5 text-right font-mono-num font-bold text-emerald-700">
-                        {currency}
-                        {p.amount}
-                      </td>
-                    </tr>
-                  ))
+                  payments.map((p) => {
+                    const mMatch =
+                      String(p.paid_for_month || '').match(/(\d+)\s*m\b/i) ||
+                      String(p.notes || '').match(/(\d+)\s*month/i) ||
+                      String(p.notes || '').match(/\((\d+)m\)/i);
+                    const months = mMatch ? Math.max(1, Number(mMatch[1])) : 1;
+                    const ratePerMonth = Math.round(Number(p.amount || 0) / months);
+                    return (
+                      <tr key={p.id}>
+                        <td className="px-4 py-2.5 font-mono-num text-slate-600">
+                          {p.paid_at.slice(0, 10)}
+                        </td>
+                        <td className="px-4 py-2.5 font-medium text-slate-900">
+                          <div>{p.plan_name || '—'}</div>
+                          <div className="text-[11px] font-normal text-slate-500">
+                            {months === 1 ? '1 Month' : `${months} Months`}
+                          </div>
+                        </td>
+                        <td className="px-4 py-2.5">{p.method}</td>
+                        <td className="px-4 py-2.5 font-mono-num text-slate-500">
+                          {p.reference || '—'}
+                        </td>
+                        <td className="px-4 py-2.5 text-right font-mono-num">
+                          <div className="font-bold text-emerald-700">
+                            {currency}
+                            {p.amount}
+                          </div>
+                          <div className="text-[11px] text-slate-500">
+                            {currency}
+                            {ratePerMonth}/mo
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })
                 )}
               </tbody>
             </table>
@@ -6529,71 +6821,55 @@ function CustomerDetailModal({
         </div>
 
         {/* Bottom-Aligned Action Footer */}
-        <div className="px-5 py-3.5 border-t border-slate-200 bg-slate-50/95 shrink-0 grid grid-cols-2 sm:flex sm:flex-wrap sm:items-center gap-2">
-          {customer.status !== 'cancelled' && (
+        <div className="px-5 py-3.5 border-t border-slate-200 bg-slate-50/95 shrink-0 flex flex-wrap items-center justify-end gap-2">
+          {!customer.kyc_verified || customer.status === 'kyc_pending' ? (
             <button
-              onClick={() => onCollect(customer)}
-              className="px-4 py-2.5 rounded-xl text-xs font-semibold bg-indigo-600 text-white hover:bg-indigo-700 cursor-pointer text-center"
+              onClick={() => onEditKyc && onEditKyc(customer)}
+              className="px-4 py-2 rounded-xl text-xs font-semibold bg-amber-600 text-white hover:bg-amber-700 cursor-pointer"
             >
-              Record Payment
-            </button>
-          )}
-          {customer.status === 'active' ? (
-            <button
-              onClick={() => onToggleConnection(customer, 'suspended')}
-              className="px-3.5 py-2.5 rounded-xl text-xs font-semibold bg-amber-50 text-amber-800 border border-amber-200 hover:bg-amber-100 cursor-pointer text-center"
-            >
-              Cut Line
+              Complete KYC to Activate
             </button>
           ) : (
-            <button
-              onClick={() => onToggleConnection(customer, 'active')}
-              className="px-3.5 py-2.5 rounded-xl text-xs font-semibold bg-emerald-600 text-white hover:bg-emerald-700 cursor-pointer text-center"
-            >
-              {customer.status === 'cancelled' ? 'Reactivate Connection' : 'Mark Active'}
-            </button>
-          )}
-          {onEditKyc && (
-            <button
-              onClick={() => onEditKyc(customer)}
-              className="px-3.5 py-2.5 rounded-xl text-xs font-semibold bg-white text-slate-800 border border-slate-200 hover:bg-slate-100 cursor-pointer text-center"
-            >
-              Edit KYC &amp; Details
-            </button>
-          )}
-          {onIssueEquipment && (
-            <button
-              onClick={() => onIssueEquipment(customer)}
-              className="px-3.5 py-2.5 rounded-xl text-xs font-semibold bg-slate-900 text-white hover:bg-slate-800 cursor-pointer text-center"
-            >
-              + Issue Equipment
-            </button>
-          )}
-          {onDepositAction && customer.status !== 'cancelled' && (
-            <button
-              onClick={() => onDepositAction('notice', customer)}
-              className="px-3.5 py-2.5 rounded-xl text-xs font-semibold bg-amber-50 text-amber-800 border border-amber-200 hover:bg-amber-100 cursor-pointer text-center"
-            >
-              {customer.cancellation_notice_date ? 'Edit 1m Notice' : 'Log 1m Notice'}
-            </button>
-          )}
-          {onDepositAction && customer.status !== 'cancelled' && (
-            <button
-              onClick={() => onDepositAction('cancel', customer)}
-              className="px-3.5 py-2.5 rounded-xl text-xs font-semibold bg-rose-50 text-rose-700 border border-rose-200 hover:bg-rose-100 cursor-pointer text-center"
-            >
-              Cancel Line
-            </button>
-          )}
-          {onDepositAction &&
-            customer.status === 'cancelled' &&
-            (customer.deposit_status === 'refund_pending' || customer.deposit_status === 'held') && (
-            <button
-              onClick={() => onDepositAction('refunded', customer)}
-              className="px-3.5 py-2.5 rounded-xl text-xs font-semibold bg-emerald-50 text-emerald-800 border border-emerald-200 hover:bg-emerald-100 cursor-pointer text-center"
-            >
-              Issue Refund
-            </button>
+            <>
+              {onEditKyc && (
+                <button
+                  onClick={() => onEditKyc(customer)}
+                  className="px-3.5 py-2 rounded-xl text-xs font-semibold bg-white text-slate-700 border border-slate-200 hover:bg-slate-100 cursor-pointer"
+                >
+                  Edit Full KYC &amp; Plan
+                </button>
+              )}
+              {onIssueEquipment && customer.status !== 'cancelled' && (
+                <button
+                  onClick={() => onIssueEquipment(customer)}
+                  className="px-3.5 py-2 rounded-xl text-xs font-semibold bg-white text-slate-700 border border-slate-200 hover:bg-slate-100 cursor-pointer"
+                >
+                  + Issue Equipment
+                </button>
+              )}
+              {customer.status === 'cancelled' ? (
+                <button
+                  onClick={() => onToggleConnection(customer, 'active')}
+                  className="px-4 py-2 rounded-xl text-xs font-semibold bg-indigo-600 text-white hover:bg-indigo-700 cursor-pointer"
+                >
+                  Reactivate Connection
+                </button>
+              ) : customer.status === 'suspended' && customer.payment_status === 'paid' ? (
+                <button
+                  onClick={() => onToggleConnection(customer, 'active')}
+                  className="px-4 py-2 rounded-xl text-xs font-semibold bg-emerald-600 text-white hover:bg-emerald-700 cursor-pointer"
+                >
+                  Mark Active (Paid)
+                </button>
+              ) : (
+                <button
+                  onClick={() => onCollect(customer)}
+                  className="px-4 py-2 rounded-xl text-xs font-semibold bg-slate-900 text-white hover:bg-slate-800 cursor-pointer"
+                >
+                  Record Payment
+                </button>
+              )}
+            </>
           )}
         </div>
       </div>
@@ -6703,12 +6979,18 @@ function KycEditModal({ customer, plans = [], currency, onClose, onSave }) {
             </div>
             <div>
               <label className="block text-xs font-semibold text-slate-600 mb-1">
-                Aadhaar Card Number
+                Aadhaar Card Number (12 digits) *
               </label>
               <input
+                type="text"
+                inputMode="numeric"
+                maxLength={12}
+                pattern="\d{12}"
+                title="Enter exact 12-digit Aadhaar number"
+                required
                 value={form.aadhaar_number}
-                onChange={(e) => setForm({ ...form, aadhaar_number: e.target.value })}
-                placeholder="XXXX XXXX XXXX"
+                onChange={(e) => setForm({ ...form, aadhaar_number: cleanAadhaar(e.target.value) })}
+                placeholder="12-digit Aadhaar number"
                 className="w-full rounded-xl border border-slate-300 px-3 py-2 font-mono-num"
               />
             </div>
@@ -6926,12 +7208,12 @@ function IssueEquipmentModal({ customer, onClose, onSave }) {
           <div className="grid grid-cols-2 gap-3">
             <div>
               <label className="block text-xs font-semibold text-slate-600 mb-1">
-                Brand &amp; Model
+                {form.item_name === 'Other Accessory' ? 'Name / Model' : 'Brand / Model'}
               </label>
               <input
                 value={form.brand_model}
                 onChange={(e) => setForm({ ...form, brand_model: e.target.value })}
-                placeholder="e.g. Syrotech / TP-Link"
+                placeholder={form.item_name === 'Other Accessory' ? 'Name / Model' : 'Brand / Model'}
                 className="w-full rounded-xl border border-slate-300 px-3 py-2"
               />
             </div>
@@ -7061,7 +7343,13 @@ function ScheduleUpgradeModal({ customer, plans, currency, onClose, onSave }) {
               <select
                 required
                 value={planId}
-                onChange={(e) => setPlanId(e.target.value)}
+                onChange={(e) => {
+                  const nextId = e.target.value;
+                  setPlanId(nextId);
+                  const nextPlan = plans.find((p) => String(p.id) === String(nextId));
+                  const avail = getAvailableTenures(nextPlan);
+                  if (!avail.includes(Number(months))) setMonths(avail[0]);
+                }}
                 className="w-full rounded-xl border border-slate-300 px-3 py-2 bg-white"
               >
                 {plans
@@ -7077,15 +7365,24 @@ function ScheduleUpgradeModal({ customer, plans, currency, onClose, onSave }) {
               <label className="block text-xs font-semibold text-slate-600 mb-1">
                 Advance Tenure
               </label>
-              <select
-                value={months}
-                onChange={(e) => setMonths(Number(e.target.value))}
-                className="w-full rounded-xl border border-slate-300 px-3 py-2 bg-white"
-              >
-                <option value={1}>1 Month</option>
-                <option value={3}>3 Months</option>
-                <option value={6}>6 Months</option>
-              </select>
+              {(() => {
+                const selPlan = plans.find((p) => String(p.id) === String(planId));
+                const avail = getAvailableTenures(selPlan);
+                const curMonths = avail.includes(Number(months)) ? Number(months) : avail[0];
+                return (
+                  <select
+                    value={curMonths}
+                    onChange={(e) => setMonths(Number(e.target.value))}
+                    className="w-full rounded-xl border border-slate-300 px-3 py-2 bg-white"
+                  >
+                    {avail.map((m) => (
+                      <option key={m} value={m}>
+                        {m === 1 ? '1 Month' : `${m} Months`}
+                      </option>
+                    ))}
+                  </select>
+                );
+              })()}
             </div>
           </div>
 
@@ -8137,7 +8434,13 @@ function ReactivateCustomerModal({ customer, plans = [], settings, currency, onC
               <select
                 required
                 value={planId}
-                onChange={(e) => setPlanId(e.target.value)}
+                onChange={(e) => {
+                  const nextId = e.target.value;
+                  setPlanId(nextId);
+                  const nextPlan = plans.find((p) => String(p.id) === String(nextId));
+                  const avail = getAvailableTenures(nextPlan);
+                  if (!avail.includes(Number(months))) setMonths(avail[0]);
+                }}
                 className="w-full rounded-xl border border-slate-300 px-3 py-2 bg-white"
               >
                 {plans.map((p) => (
@@ -8149,17 +8452,23 @@ function ReactivateCustomerModal({ customer, plans = [], settings, currency, onC
             </div>
             <div>
               <label className="block text-xs font-semibold text-slate-600 mb-1">Plan Tenure *</label>
-              <select
-                value={months}
-                onChange={(e) => setMonths(Number(e.target.value))}
-                className="w-full rounded-xl border border-slate-300 px-3 py-2 bg-white"
-              >
-                <option value={1}>1 Month</option>
-                <option value={3}>3 Months</option>
-                <option value={6}>6 Months</option>
-                <option value={9}>9 Months</option>
-                <option value={12}>12 Months</option>
-              </select>
+              {(() => {
+                const avail = getAvailableTenures(selectedPlan);
+                const curMonths = avail.includes(Number(months)) ? Number(months) : avail[0];
+                return (
+                  <select
+                    value={curMonths}
+                    onChange={(e) => setMonths(Number(e.target.value))}
+                    className="w-full rounded-xl border border-slate-300 px-3 py-2 bg-white"
+                  >
+                    {avail.map((m) => (
+                      <option key={m} value={m}>
+                        {m === 1 ? '1 Month' : `${m} Months`}
+                      </option>
+                    ))}
+                  </select>
+                );
+              })()}
             </div>
           </div>
 
@@ -8289,6 +8598,83 @@ function ReactivateCustomerModal({ customer, plans = [], settings, currency, onC
               className="px-5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-semibold cursor-pointer disabled:opacity-50"
             >
               {submitting ? 'Reactivating...' : 'Confirm & Reactivate'}
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+  );
+}
+
+function DeleteCustomerModal({ customer, onClose, onConfirm }) {
+  const [confirmText, setConfirmText] = useState('');
+  const [deleting, setDeleting] = useState(false);
+  const isConfirmed = confirmText.trim().toUpperCase() === 'DELETE';
+
+  const handleSubmit = async (e) => {
+    e.preventDefault();
+    if (!isConfirmed) return;
+    setDeleting(true);
+    try {
+      await onConfirm();
+    } finally {
+      setDeleting(false);
+    }
+  };
+
+  return (
+    <div className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-sm flex items-end sm:items-center justify-center sm:p-4">
+      <div className="bg-white rounded-t-2xl sm:rounded-2xl shadow-2xl w-full max-w-md overflow-hidden">
+        <div className="px-6 py-4 border-b border-rose-100 bg-rose-50/70 flex items-center justify-between">
+          <div>
+            <h3 className="font-bold text-rose-900">Permanently Delete Customer?</h3>
+            <p className="text-xs text-rose-700 mt-0.5">
+              {customer.name} ({customer.customer_code}) · {customer.phone}
+            </p>
+          </div>
+          <button onClick={onClose} className="text-slate-400 hover:text-slate-700 text-lg font-bold cursor-pointer">
+            ✕
+          </button>
+        </div>
+
+        <form onSubmit={handleSubmit} className="p-6 space-y-4 text-sm">
+          <div className="p-3.5 rounded-xl bg-rose-50 border border-rose-200 text-xs text-rose-900 space-y-1.5 leading-relaxed">
+            <div className="font-bold">Warning: This cannot be undone!</div>
+            <div>
+              Deleting this customer will permanently erase all of their <strong>invoices, payment history, revenue &amp; profit records, issued equipment, and deposit ledger</strong>.
+            </div>
+            <div className="text-rose-800">
+              If this customer simply disconnected, use <strong>Deposits &amp; Refunds → Cancel Line</strong> instead so your financial records stay intact.
+            </div>
+          </div>
+
+          <div>
+            <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+              Type <span className="font-mono-num font-bold text-rose-700">DELETE</span> to confirm permanent removal
+            </label>
+            <input
+              autoFocus
+              value={confirmText}
+              onChange={(e) => setConfirmText(e.target.value)}
+              placeholder="Type DELETE"
+              className="w-full rounded-xl border border-slate-300 px-3.5 py-2.5 font-mono-num text-sm focus:outline-none focus:ring-2 focus:ring-rose-500/30 focus:border-rose-500"
+            />
+          </div>
+
+          <div className="pt-1 flex justify-end gap-2">
+            <button
+              type="button"
+              onClick={onClose}
+              className="px-4 py-2 rounded-xl border border-slate-200 text-slate-700 font-semibold cursor-pointer"
+            >
+              Keep Customer
+            </button>
+            <button
+              type="submit"
+              disabled={!isConfirmed || deleting}
+              className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-semibold cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+            >
+              {deleting ? 'Deleting...' : 'Delete Permanently'}
             </button>
           </div>
         </form>

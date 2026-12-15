@@ -262,148 +262,6 @@ function seedDatabase() {
     }
   }
 
-  const customerCount = db.prepare('SELECT COUNT(*) AS count FROM customers').get().count;
-  if (customerCount === 0) {
-    const plans = db.prepare('SELECT id, price FROM plans ORDER BY speed_mbps ASC').all();
-    const p50 = plans[0]?.id || 1;
-    const p150 = plans[1]?.id || 2;
-    const p300 = plans[2]?.id || 3;
-    const p1000 = plans[3]?.id || 4;
-
-    const insertCustomer = db.prepare(`
-      INSERT INTO customers (customer_code, name, phone, email, address, area, plan_id, status, payment_status, amount_due, billing_day, next_due_date, last_paid_date, notes)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `);
-
-    insertCustomer.run(
-      'NF-1001',
-      'Aarav Sharma',
-      '9811223344',
-      'aarav.sharma@example.com',
-      'Flat 402, Palm Grove Apartments',
-      'Indiranagar',
-      p150,
-      'active',
-      'paid',
-      0,
-      5,
-      '2027-01-05',
-      '2026-12-05',
-      'Auto-pays via UPI on the 5th'
-    );
-
-    insertCustomer.run(
-      'NF-1002',
-      'Priya Nair',
-      '9822334455',
-      'priya.nair@example.com',
-      '18, 2nd Cross, 1st Block',
-      'Koramangala',
-      p300,
-      'active',
-      'overdue',
-      1199,
-      1,
-      '2026-12-01',
-      '2026-11-01',
-      'Reminder sent on WhatsApp'
-    );
-
-    insertCustomer.run(
-      'NF-1003',
-      'Rohan Verma',
-      '9833445566',
-      'rohan.v@example.com',
-      'House 77, Green Park Lane',
-      'HSR Layout',
-      p150,
-      'active',
-      'pending',
-      799,
-      15,
-      '2026-12-15',
-      '2026-11-15',
-      'Prefers cash or UPI collection'
-    );
-
-    insertCustomer.run(
-      'NF-1004',
-      'PixelCraft Studio',
-      '9844556677',
-      'ops@pixelcraft.io',
-      '3rd Floor, Tech Hub Tower',
-      'Whitefield',
-      p1000,
-      'active',
-      'paid',
-      0,
-      10,
-      '2027-01-10',
-      '2026-12-10',
-      'Static IP assigned: 103.44.12.88'
-    );
-
-    insertCustomer.run(
-      'NF-1005',
-      'Meera Krishnan',
-      '9855667788',
-      'meera.k@example.com',
-      'B-12, Maple Residency',
-      'Sector 14',
-      p50,
-      'suspended',
-      'overdue',
-      998,
-      1,
-      '2026-11-01',
-      '2026-09-02',
-      '2 months due — temporarily suspended'
-    );
-
-    const insertPayment = db.prepare(`
-      INSERT INTO payments (customer_id, plan_id, amount, method, reference, paid_for_month, notes, paid_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-    `);
-
-    insertPayment.run(1, p150, 799, 'UPI', 'UPI-88421092', '2026-12', 'Monthly renewal', '2026-12-05T10:15:00Z');
-    insertPayment.run(4, p1000, 2499, 'Bank Transfer', 'NEFT-903122', '2026-12', 'Corporate invoice #412', '2026-12-10T14:30:00Z');
-    insertPayment.run(2, p300, 1199, 'UPI', 'UPI-77210045', '2026-11', 'November cycle', '2026-11-02T09:10:00Z');
-  }
-
-  const leadCount = db.prepare('SELECT COUNT(*) AS count FROM leads').get().count;
-  if (leadCount === 0) {
-    const plans = db.prepare('SELECT id FROM plans ORDER BY speed_mbps ASC').all();
-    const p150 = plans[1]?.id || 2;
-    const p300 = plans[2]?.id || 3;
-
-    const insertLead = db.prepare(`
-      INSERT INTO leads (name, phone, email, address, area, plan_id, notes, status)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-    `);
-
-    insertLead.run(
-      'Vikram Malhotra',
-      '9899001122',
-      'vikram.m@example.com',
-      '24, Orchid Enclave, 4th Main',
-      'Indiranagar',
-      p150,
-      'Wants installation this weekend',
-      'new'
-    );
-
-    insertLead.run(
-      'Sneha Patel',
-      '9888776655',
-      'sneha.patel@example.com',
-      'Flat 1104, Skyline Towers',
-      'Koramangala',
-      p300,
-      'Switching from previous ISP, needs dual-band router',
-      'contacted'
-    );
-  }
-
   const bannerCount = db.prepare('SELECT COUNT(*) AS count FROM banners').get().count;
   if (bannerCount === 0) {
     db.prepare(`
@@ -545,6 +403,14 @@ if (!payColsExtra.includes('deposit_collected')) {
 if (!payColsExtra.includes('deposit_receipt_no')) {
   db.exec("ALTER TABLE payments ADD COLUMN deposit_receipt_no TEXT DEFAULT ''");
 }
+if (!payColsExtra.includes('activation_charge')) {
+  db.exec('ALTER TABLE payments ADD COLUMN activation_charge REAL NOT NULL DEFAULT 0');
+}
+
+const custColsBilling = db.prepare('PRAGMA table_info(customers)').all().map((c) => c.name);
+if (!custColsBilling.includes('billing_months')) {
+  db.exec('ALTER TABLE customers ADD COLUMN billing_months INTEGER NOT NULL DEFAULT 1');
+}
 
 // Migrate legacy NovaFiber branding in existing DBs to CityFiber
 db.exec("UPDATE settings SET value = 'CityFiber' WHERE key = 'brand_name' AND value = 'NovaFiber'");
@@ -631,16 +497,6 @@ if (!has40Mbps) {
     'wifi_only', 'No FUP', JSON.stringify({ '1': 999, '3': 899 }), 'No FUP', 0, 1, 0
   );
 
-  // Re-link seeded customers to the new plans
-  const p60 = db.prepare('SELECT id FROM plans WHERE speed_mbps = 60 LIMIT 1').get()?.id;
-  const p100 = db.prepare('SELECT id FROM plans WHERE speed_mbps = 100 AND is_truly_unlimited = 0 LIMIT 1').get()?.id;
-  const p150 = db.prepare('SELECT id FROM plans WHERE speed_mbps = 150 LIMIT 1').get()?.id;
-  const p200 = db.prepare('SELECT id FROM plans WHERE speed_mbps = 200 LIMIT 1').get()?.id;
-  if (p100) db.prepare("UPDATE customers SET plan_id = ? WHERE customer_code IN ('NF-1001','NF-1003')").run(p100);
-  if (p150) db.prepare("UPDATE customers SET plan_id = ? WHERE customer_code = 'NF-1002'").run(p150);
-  if (p200) db.prepare("UPDATE customers SET plan_id = ? WHERE customer_code = 'NF-1004'").run(p200);
-  if (p60) db.prepare("UPDATE customers SET plan_id = ? WHERE customer_code = 'NF-1005'").run(p60);
-  if (p100) db.prepare("UPDATE leads SET plan_id = ? WHERE plan_id IS NULL").run(p100);
 }
 
 // Keep per-payment upstream_share at 0 so Upstream ISP payouts are tracked directly via Upstream ISP / RailWire expenses

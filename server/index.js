@@ -167,7 +167,20 @@ let lastHydratedAt = 0;
 
 async function ensureDbReady(forceRefresh = false) {
   const now = Date.now();
-  if (!forceRefresh && lastHydratedAt > 0 && now - lastHydratedAt < 15000) {
+  if (!forceRefresh && lastHydratedAt > 0) {
+    // Serve warm reads immediately (0ms); refresh quietly in background if older than 20s
+    if (now - lastHydratedAt >= 20000 && !hydratePromise) {
+      hydratePromise = (async () => {
+        try {
+          await loadFromFirebaseToSqlite(db);
+          lastHydratedAt = Date.now();
+        } catch (err) {
+          console.error('[Firebase Background Refresh Error]', err?.message || err);
+        } finally {
+          hydratePromise = null;
+        }
+      })();
+    }
     return;
   }
   if (!hydratePromise) {
@@ -175,7 +188,7 @@ async function ensureDbReady(forceRefresh = false) {
       try {
         const res = await loadFromFirebaseToSqlite(db);
         if (!res.loaded && lastHydratedAt === 0) {
-          await syncAllToFirebase(db);
+          await syncAllToFirebase(db, { force: true });
         }
         lastHydratedAt = Date.now();
       } catch (err) {
@@ -335,14 +348,31 @@ function generateCustomerCode() {
   return `NF-${nextNum}`;
 }
 
+function computePlanTenureTotal(basePrice, pricingTiersJson, months = 1, settings = null) {
+  let tiers = {};
+  try {
+    tiers = typeof pricingTiersJson === 'string' ? JSON.parse(pricingTiersJson || '{}') : (pricingTiersJson || {});
+  } catch {
+    tiers = {};
+  }
+  const m = Math.max(1, Number(months || 1));
+  const monthlyRate = Number(tiers[String(m)] ?? basePrice ?? 0);
+  const baseTotal = monthlyRate * m;
+  const s = settings || getSettingsObject();
+  const gstOn = s.gst_enabled !== 'false';
+  const gstRate = Number(s.gst_rate ?? 18);
+  return gstOn ? Math.round(baseTotal * (1 + gstRate / 100)) : Math.round(baseTotal);
+}
+
 function syncOverdueCustomers() {
   const today = new Date().toISOString().slice(0, 10);
+  const settings = getSettingsObject();
 
   // 0. Auto-apply any scheduled plan upgrades whose current due date has arrived
   const dueUpgrades = db
     .prepare(`
       SELECT c.id, c.upcoming_plan_id, c.upcoming_plan_months, c.upcoming_plan_paid, c.next_due_date,
-             up.price AS upcoming_price
+             up.price AS upcoming_price, up.pricing_tiers AS upcoming_pricing_tiers
       FROM customers c
       JOIN plans up ON c.upcoming_plan_id = up.id
       WHERE c.upcoming_plan_id IS NOT NULL AND c.next_due_date <= ? AND c.status != 'cancelled'
@@ -351,23 +381,25 @@ function syncOverdueCustomers() {
 
   const applyUpgradePaid = db.prepare(`
     UPDATE customers
-    SET plan_id = ?, payment_status = 'paid', amount_due = 0, next_due_date = ?,
+    SET plan_id = ?, billing_months = ?, payment_status = 'paid', amount_due = 0, next_due_date = ?,
         upcoming_plan_id = NULL, upcoming_plan_months = 1, upcoming_plan_paid = 0, upcoming_plan_note = ''
     WHERE id = ?
   `);
   const applyUpgradeUnpaid = db.prepare(`
     UPDATE customers
-    SET plan_id = ?, payment_status = 'pending', amount_due = ?,
+    SET plan_id = ?, billing_months = ?, payment_status = 'pending', amount_due = ?,
         upcoming_plan_id = NULL, upcoming_plan_months = 1, upcoming_plan_paid = 0, upcoming_plan_note = ''
     WHERE id = ?
   `);
 
   for (const u of dueUpgrades) {
+    const upMonths = Math.max(1, Number(u.upcoming_plan_months || 1));
     if (u.upcoming_plan_paid) {
-      const nextDue = addMonths(u.next_due_date, u.upcoming_plan_months || 1);
-      applyUpgradePaid.run(u.upcoming_plan_id, nextDue, u.id);
+      const nextDue = addMonths(u.next_due_date, upMonths);
+      applyUpgradePaid.run(u.upcoming_plan_id, upMonths, nextDue, u.id);
     } else {
-      applyUpgradeUnpaid.run(u.upcoming_plan_id, Number(u.upcoming_price || 0), u.id);
+      const renewalDue = computePlanTenureTotal(u.upcoming_price, u.upcoming_pricing_tiers, upMonths, settings);
+      applyUpgradeUnpaid.run(u.upcoming_plan_id, upMonths, renewalDue, u.id);
     }
   }
 
@@ -379,13 +411,13 @@ function syncOverdueCustomers() {
   `).run(today);
 
   // 2. Any active/suspended customer whose prepaid cycle expired (paid, but next_due_date < today)
-  //    rolls into overdue with their plan price as amount_due so nobody is ever missed
+  //    rolls into overdue with their full cycle price (1m/3m/6m/etc.) so nobody is ever missed
   const expiredPaid = db
     .prepare(`
-      SELECT c.id, p.price AS plan_price
+      SELECT c.id, c.billing_months, p.price AS plan_price, p.pricing_tiers AS plan_pricing_tiers
       FROM customers c
       LEFT JOIN plans p ON c.plan_id = p.id
-      WHERE c.status != 'disconnected'
+      WHERE c.status NOT IN ('disconnected', 'cancelled')
         AND c.payment_status = 'paid'
         AND c.next_due_date < ?
     `)
@@ -398,7 +430,10 @@ function syncOverdueCustomers() {
     WHERE id = ?
   `);
   for (const row of expiredPaid) {
-    markExpired.run(Number(row.plan_price || 0), row.id);
+    markExpired.run(
+      computePlanTenureTotal(row.plan_price, row.plan_pricing_tiers, row.billing_months || 1, settings),
+      row.id
+    );
   }
 }
 
@@ -408,7 +443,15 @@ function enrichCustomerRow(row) {
   const days_until_due = Number.isNaN(dueMs)
     ? null
     : Math.round((dueMs - todayMs) / 86400000);
-  return { ...row, days_until_due };
+  const billing_months = Math.max(1, Number(row.billing_months || 1));
+  const upcoming_total = row.upcoming_plan_id
+    ? computePlanTenureTotal(
+        row.upcoming_plan_price,
+        row.upcoming_pricing_tiers,
+        row.upcoming_plan_months || 1
+      )
+    : 0;
+  return { ...row, days_until_due, billing_months, upcoming_total };
 }
 
 // ==========================================
@@ -1083,16 +1126,17 @@ app.post('/api/customer/razorpay/verify', requireCustomer, async (req, res) => {
 
   const remainingDue = Math.max(0, Number(customer.amount_due || 0) - paidAmount);
   const newPaymentStatus = remainingDue === 0 ? 'paid' : 'pending';
+  const effectiveMonths = Math.max(1, Number(tenure_months || customer.billing_months || 1));
   const nextDue =
     remainingDue === 0
-      ? addMonths(customer.next_due_date, Math.max(1, Number(tenure_months || 1)))
+      ? addMonths(customer.next_due_date, effectiveMonths)
       : customer.next_due_date;
 
   db.prepare(`
     UPDATE customers
-    SET payment_status = ?, amount_due = ?, last_paid_date = ?, next_due_date = ?
+    SET payment_status = ?, amount_due = ?, last_paid_date = ?, next_due_date = ?, billing_months = ?
     WHERE id = ?
-  `).run(newPaymentStatus, remainingDue, today, nextDue, customer.id);
+  `).run(newPaymentStatus, remainingDue, today, nextDue, effectiveMonths, customer.id);
 
   res.json({ message: 'Payment verified and recorded.', reference: razorpay_payment_id });
 });
@@ -1553,8 +1597,9 @@ app.get('/api/admin/customers', requireAdmin, (req, res) => {
   syncOverdueCustomers();
   const { status, payment_status, search } = req.query;
   let sql = `
-    SELECT c.*, p.name AS plan_name, p.speed_mbps, p.price AS plan_price,
-           up.name AS upcoming_plan_name, up.speed_mbps AS upcoming_speed_mbps, up.price AS upcoming_plan_price
+    SELECT c.*, p.name AS plan_name, p.speed_mbps, p.price AS plan_price, p.pricing_tiers AS plan_pricing_tiers,
+           up.name AS upcoming_plan_name, up.speed_mbps AS upcoming_speed_mbps, up.price AS upcoming_plan_price,
+           up.pricing_tiers AS upcoming_pricing_tiers
     FROM customers c
     LEFT JOIN plans p ON c.plan_id = p.id
     LEFT JOIN plans up ON c.upcoming_plan_id = up.id
@@ -1632,6 +1677,11 @@ app.get('/api/admin/customers/:id/details', requireAdmin, (req, res) => {
   res.json({ customer: enrichCustomerRow(customer), payments, equipment, deposits });
 });
 
+function normalizeAadhaar(val) {
+  const digits = String(val || '').replace(/\D/g, '');
+  return /^\d{12}$/.test(digits) ? digits : null;
+}
+
 app.post('/api/admin/customers', requireAdmin, (req, res) => {
   const {
     name,
@@ -1656,12 +1706,23 @@ app.post('/api/admin/customers', requireAdmin, (req, res) => {
   if (!name || !phone || !address) {
     return res.status(400).json({ error: 'Customer name, phone, and address are required.' });
   }
+  const hasAadhaarInput = String(aadhaar_number || '').trim().length > 0;
+  const cleanAadhaar = hasAadhaarInput ? normalizeAadhaar(aadhaar_number) : '';
+  if (kyc_verified && !cleanAadhaar) {
+    return res.status(400).json({ error: 'Aadhaar card number must be exactly 12 digits.' });
+  }
+  if (hasAadhaarInput && !cleanAadhaar) {
+    return res.status(400).json({ error: 'Aadhaar card number must be exactly 12 digits.' });
+  }
 
+  const effectiveStatus = kyc_verified ? status : 'kyc_pending';
+  const effectivePaymentStatus = kyc_verified ? payment_status : 'pending';
   const plan = plan_id ? db.prepare('SELECT * FROM plans WHERE id = ?').get(Number(plan_id)) : null;
-  const computedDue =
-    amount_due !== undefined && amount_due !== ''
+  const computedDue = !kyc_verified
+    ? 0
+    : amount_due !== undefined && amount_due !== ''
       ? Number(amount_due)
-      : payment_status === 'paid'
+      : effectivePaymentStatus === 'paid'
         ? 0
         : plan
           ? plan.price
@@ -1685,13 +1746,13 @@ app.post('/api/admin/customers', requireAdmin, (req, res) => {
       String(address).trim(),
       String(area).trim(),
       plan ? plan.id : null,
-      status,
-      payment_status,
+      effectiveStatus,
+      effectivePaymentStatus,
       computedDue,
       new Date().getUTCDate(),
       dueDate,
-      payment_status === 'paid' ? today : null,
-      String(aadhaar_number).trim(),
+      effectivePaymentStatus === 'paid' ? today : null,
+      cleanAadhaar,
       kyc_verified ? 1 : 0,
       Number(security_deposit ?? 1500),
       installation_date || today,
@@ -1755,6 +1816,11 @@ app.put('/api/admin/customers/:id', requireAdmin, (req, res) => {
     notes = existing.notes,
   } = req.body || {};
 
+  const cleanAadhaar = normalizeAadhaar(aadhaar_number);
+  if (!cleanAadhaar) {
+    return res.status(400).json({ error: 'Aadhaar card number must be exactly 12 digits.' });
+  }
+
   db.prepare(`
     UPDATE customers
     SET name = ?, phone = ?, alternate_phone = ?, email = ?, address = ?, area = ?, plan_id = ?,
@@ -1773,7 +1839,7 @@ app.put('/api/admin/customers/:id', requireAdmin, (req, res) => {
     payment_status,
     Number(amount_due),
     next_due_date,
-    String(aadhaar_number).trim(),
+    cleanAadhaar,
     kyc_verified ? 1 : 0,
     Number(security_deposit ?? 1500),
     String(installation_date || '').trim(),
@@ -1799,8 +1865,13 @@ app.patch('/api/admin/customers/:id/connection', requireAdmin, (req, res) => {
   if (!['active', 'suspended', 'disconnected'].includes(status)) {
     return res.status(400).json({ error: 'Invalid connection status.' });
   }
-  const existing = db.prepare('SELECT id, status FROM customers WHERE id = ?').get(id);
+  const existing = db.prepare('SELECT id, status, kyc_verified FROM customers WHERE id = ?').get(id);
   if (!existing) return res.status(404).json({ error: 'Customer not found.' });
+  if (status === 'active' && !existing.kyc_verified) {
+    return res.status(400).json({
+      error: 'Complete customer KYC (12-digit Aadhaar) before activating this connection.',
+    });
+  }
   if (existing.status === 'cancelled' && status === 'active') {
     return res.status(400).json({
       error: 'Cancelled connections must be reactivated via the Reactivate workflow so due dates, deposit, and billing reset cleanly.',
@@ -1972,6 +2043,7 @@ app.post('/api/admin/payments', requireAdmin, (req, res) => {
     customer_id,
     amount,
     deposit_amount = 0,
+    activation_charge = 0,
     tenure_months = 1,
     method = 'UPI',
     reference = '',
@@ -1984,9 +2056,13 @@ app.post('/api/admin/payments', requireAdmin, (req, res) => {
 
   const customer = db.prepare('SELECT * FROM customers WHERE id = ?').get(Number(customer_id));
   if (!customer) return res.status(404).json({ error: 'Customer not found.' });
+  if (!customer.kyc_verified) {
+    return res.status(400).json({ error: 'Complete customer KYC before collecting payment.' });
+  }
 
   const paidAmount = Number(amount);
   const depositAmt = Math.max(0, Number(deposit_amount || 0));
+  const activationAmt = Math.max(0, Number(activation_charge || 0));
   const plan = customer.plan_id ? db.prepare('SELECT * FROM plans WHERE id = ?').get(customer.plan_id) : null;
   const computedUpstream =
     req.body?.upstream_share !== undefined && req.body?.upstream_share !== ''
@@ -1999,14 +2075,15 @@ app.post('/api/admin/payments', requireAdmin, (req, res) => {
 
   const insertResult = db
     .prepare(`
-      INSERT INTO payments (customer_id, plan_id, amount, upstream_share, method, reference, paid_for_month, notes, paid_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO payments (customer_id, plan_id, amount, upstream_share, activation_charge, method, reference, paid_for_month, notes, paid_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `)
     .run(
       customer.id,
       customer.plan_id,
       paidAmount,
       computedUpstream,
+      activationAmt,
       method,
       String(reference).trim(),
       monthLabel,
@@ -2053,16 +2130,17 @@ app.post('/api/admin/payments', requireAdmin, (req, res) => {
 
   const remainingDue = Math.max(0, Number(customer.amount_due || 0) - (paidAmount + depositAmt));
   const newPaymentStatus = remainingDue === 0 ? 'paid' : customer.payment_status === 'paid' ? 'pending' : customer.payment_status;
+  const effectiveMonths = Math.max(1, Number(tenure_months || customer.billing_months || 1));
   const nextDue =
     remainingDue === 0
-      ? addMonths(customer.next_due_date, Math.max(1, Number(tenure_months || 1)))
+      ? addMonths(customer.next_due_date, effectiveMonths)
       : customer.next_due_date;
 
   db.prepare(`
     UPDATE customers
-    SET payment_status = ?, amount_due = ?, last_paid_date = ?, next_due_date = ?
+    SET payment_status = ?, amount_due = ?, last_paid_date = ?, next_due_date = ?, billing_months = ?
     WHERE id = ?
-  `).run(newPaymentStatus, remainingDue, today, nextDue, customer.id);
+  `).run(newPaymentStatus, remainingDue, today, nextDue, effectiveMonths, customer.id);
 
   const payment = db
     .prepare(`
@@ -2425,6 +2503,11 @@ app.put('/api/admin/expenses/:id', requireAdmin, (req, res) => {
     notes = existing.notes,
   } = req.body || {};
 
+  const cleanAadhaar = normalizeAadhaar(aadhaar_number);
+  if (!cleanAadhaar) {
+    return res.status(400).json({ error: 'Aadhaar card number must be exactly 12 digits.' });
+  }
+
   db.prepare(`
     UPDATE expenses
     SET title = ?, category = ?, amount = ?, expense_date = ?, paid_to = ?, payment_method = ?, notes = ?
@@ -2523,7 +2606,16 @@ app.patch('/api/admin/customers/:id/kyc', requireAdmin, (req, res) => {
     amount_due = existing.amount_due ?? 0,
     next_due_date = existing.next_due_date || '',
     notes = existing.notes || '',
+    equipment = [],
   } = req.body || {};
+
+  const cleanAadhaar = normalizeAadhaar(aadhaar_number);
+  if (!cleanAadhaar) {
+    return res.status(400).json({ error: 'Aadhaar card number must be exactly 12 digits.' });
+  }
+
+  const nextStatus =
+    kyc_verified && (!status || status === 'kyc_pending') ? 'active' : String(status || existing.status).trim();
 
   db.prepare(`
     UPDATE customers
@@ -2537,7 +2629,7 @@ app.patch('/api/admin/customers/:id/kyc', requireAdmin, (req, res) => {
     String(name).trim(),
     String(phone).trim(),
     String(email).trim(),
-    String(aadhaar_number).trim(),
+    cleanAadhaar,
     String(alternate_phone).trim(),
     kyc_verified ? 1 : 0,
     Number(security_deposit ?? 1500),
@@ -2545,7 +2637,7 @@ app.patch('/api/admin/customers/:id/kyc', requireAdmin, (req, res) => {
     String(address).trim(),
     String(area).trim(),
     plan_id ? Number(plan_id) : null,
-    String(status).trim(),
+    nextStatus,
     String(payment_status).trim(),
     Number(amount_due ?? 0),
     String(next_due_date).trim(),
@@ -2553,7 +2645,38 @@ app.patch('/api/admin/customers/:id/kyc', requireAdmin, (req, res) => {
     id
   );
 
-  res.json({ success: true });
+  if (Array.isArray(equipment) && equipment.length > 0) {
+    const today = new Date().toISOString().slice(0, 10);
+    const insertEquip = db.prepare(`
+      INSERT INTO customer_equipment (customer_id, item_name, brand_model, serial_number, quantity, condition_issued, status, issued_date, notes)
+      VALUES (?, ?, ?, ?, ?, 'Good', 'issued', ?, ?)
+    `);
+    for (const eq of equipment) {
+      if (!eq || !eq.item_name || !String(eq.item_name).trim()) continue;
+      insertEquip.run(
+        id,
+        String(eq.item_name).trim(),
+        String(eq.brand_model || '').trim(),
+        String(eq.serial_number || '').trim(),
+        String(eq.quantity || '1').trim(),
+        installation_date || today,
+        String(eq.notes || '').trim()
+      );
+      const qtyNum = parseFloat(String(eq.quantity || '1')) || 1;
+      adjustInventoryStock(eq.item_name, -qtyNum);
+    }
+  }
+
+  const updated = db
+    .prepare(`
+      SELECT c.*, p.name AS plan_name, p.speed_mbps, p.price AS plan_price
+      FROM customers c
+      LEFT JOIN plans p ON c.plan_id = p.id
+      WHERE c.id = ?
+    `)
+    .get(id);
+
+  res.json({ success: true, customer: updated });
 });
 
 function adjustInventoryStock(itemName, delta) {
@@ -2777,6 +2900,11 @@ app.put('/api/admin/inventory/:id', requireAdmin, (req, res) => {
     unit_cost = existing.unit_cost,
     notes = existing.notes,
   } = req.body || {};
+
+  const cleanAadhaar = normalizeAadhaar(aadhaar_number);
+  if (!cleanAadhaar) {
+    return res.status(400).json({ error: 'Aadhaar card number must be exactly 12 digits.' });
+  }
 
   db.prepare(`
     UPDATE inventory_items
@@ -3188,6 +3316,7 @@ app.post('/api/admin/customers/:id/reactivate', requireAdmin, (req, res) => {
     UPDATE customers
     SET status = 'active',
         plan_id = ?,
+        billing_months = ?,
         installation_date = ?,
         next_due_date = ?,
         payment_status = ?,
@@ -3210,6 +3339,7 @@ app.post('/api/admin/customers/:id/reactivate', requireAdmin, (req, res) => {
     WHERE id = ?
   `).run(
     plan.id,
+    months,
     startDate,
     nextDueDate,
     nextPaymentStatus,
